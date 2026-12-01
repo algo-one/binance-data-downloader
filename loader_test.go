@@ -3546,3 +3546,90 @@ func TestSameKeyJoinersHoldNoPermit(t *testing.T) {
 		t.Errorf("made %d archive requests, want 2 (one sidecar, one zip)", n)
 	}
 }
+
+// TestSourceAdmissionRechecksBucketPause models a source queued behind a
+// throttled source. The pause is published before the first permit is returned.
+func TestSourceAdmissionRechecksBucketPause(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		cancel bool
+	}{{"wait", false}, {"cancel", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l := &Loader{sem: newSemaphore(1), minPause: time.Second, maxPause: time.Second, logger: slog.New(slog.DiscardHandler)}
+				first, err := l.holdSource(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				result := make(chan error, 1)
+				go func() {
+					release, err := l.holdSource(ctx)
+					if err == nil {
+						release()
+					}
+					result <- err
+				}()
+				synctest.Wait()
+				throttle := translateVisionError(&vision.RateLimitError{Key: "archive", RetryAfter: time.Second})
+				if !l.pause(t.Context(), throttle) {
+					t.Fatal("throttle did not pause")
+				}
+				first()
+				synctest.Wait()
+				if len(l.sem) != 0 {
+					t.Fatal("paused source holds work capacity")
+				}
+				select {
+				case err := <-result:
+					t.Fatalf("source admitted during pause: %v", err)
+				default:
+				}
+				if tc.cancel {
+					cancel()
+					if err := <-result; !errors.Is(err, context.Canceled) {
+						t.Fatalf("cancel: %v", err)
+					}
+					return
+				}
+				time.Sleep(time.Second)
+				if err := <-result; err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}
+
+func TestSourceCompletionRespectsRetryBudget(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		retry bool
+	}{{"eligible", true}, {"exhausted", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l := &Loader{minPause: time.Second, maxPause: time.Second, logger: slog.New(slog.DiscardHandler)}
+				original := translateVisionError(&vision.RateLimitError{Key: "archive", RetryAfter: time.Second})
+				got := l.completeSource(t.Context(), original, tc.retry)
+				if !errors.Is(got, ErrRateLimited) {
+					t.Fatalf("lost rate limit: %v", got)
+				}
+				if closed := time.Until(l.gate.until) > 0; closed != tc.retry {
+					t.Fatalf("gate closed = %v, retry = %v", closed, tc.retry)
+				}
+				if tc.retry {
+					time.Sleep(time.Millisecond)
+					before := l.gate.until
+					if !l.pause(t.Context(), got) || !l.gate.until.Equal(before) {
+						t.Fatal("published pause was extended")
+					}
+				} else if !l.pause(t.Context(), got) || time.Until(l.gate.until) <= 0 {
+					t.Fatal("eligible joiner could not publish pause")
+				}
+			})
+		})
+	}
+}

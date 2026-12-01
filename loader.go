@@ -129,8 +129,8 @@ type Loader struct {
 	// spec is the speculative allowance: how many chunks every stream on this
 	// Loader together may fetch *ahead* of what their consumers have asked for.
 	// It is what bounds memory now that sem does not — see [Loader.stream]. It
-	// is the same size as sem, so the default memory bound is what it was when
-	// one semaphore did both jobs.
+	// is the same size as sem; each active iterator may also retain its current
+	// or demanded chunk.
 	spec semaphore
 
 	// gate pauses every worker at once when the bucket says to slow down.
@@ -206,11 +206,9 @@ func NewLoader(opts ...Option) (*Loader, error) {
 
 	// The cache takes a permit inside its singleflight call, not before it —
 	// see the note on cache.limit for why that order is the one that keeps
-	// requirement 5 and cannot deadlock. A method value: sem.hold bound to this
-	// sem, passed around as an ordinary func.
-	c.limit = sem.hold
-
-	return &Loader{
+	// requirement 5 and cannot deadlock. It is wired after the Loader exists
+	// so it can also check the shared gate.
+	l := &Loader{
 		cache:  c,
 		lister: vision.NewLister(cfg.listBaseURL, cfg.client, cfg.policy),
 		// includePartial is left at its zero value: the candle currently
@@ -240,7 +238,39 @@ func NewLoader(opts ...Option) (*Loader, error) {
 		now:      cfg.now,
 		logger:   cfg.logger,
 		progress: cfg.progress,
-	}, nil
+	}
+
+	// Admission is checked again after the permit wait: another source may
+	// have closed the bucket gate while this load was queued.
+	c.limit = l.holdSource
+	return l, nil
+}
+
+// holdSource checks the gate after acquiring capacity. A throttled load
+// publishes its pause before releasing its permit, so queued sources see it.
+func (l *Loader) holdSource(ctx context.Context) (func(), error) {
+	for {
+		if err := l.gate.wait(ctx); err != nil {
+			return nil, err
+		}
+		release, err := l.sem.hold(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			release()
+			return nil, err
+		}
+		// Check after the capacity wait. A closed gate must not occupy a
+		// permit while it sleeps, or unrelated work can starve.
+		l.gate.mu.Lock()
+		open := time.Until(l.gate.until) <= 0
+		l.gate.mu.Unlock()
+		if open {
+			return release, nil
+		}
+		release()
+	}
 }
 
 // Fetch returns every candle in the requested range, in ascending order of open
@@ -425,8 +455,9 @@ func (l *Loader) FetchAll(ctx context.Context, reqs []Request) (map[Request][]Kl
 // active iterator — the one being yielded, or the one its loop is waiting for —
 // plus a speculative allowance, shared by every stream on the Loader, for
 // chunks fetched ahead of the loop. The allowance is the [WithConcurrency]
-// setting, so with the default five years of 1m candles streams in about
-// 110 MB instead of 820 MB.
+// setting, so with the default five years of 1m candles streams in
+// about 126 MB for one iterator instead of 820 MB, before allocation overhead.
+// Each additional active iterator can retain another current chunk.
 //
 // The floor is one chunk, and a chunk is a whole archive. A month of 1s candles
 // decodes to roughly 810 MB whatever this function does, because the cache's
@@ -1012,15 +1043,15 @@ func (l *Loader) claim(ctx context.Context, demanded <-chan struct{}) (speculati
 // retrying earns the next, longer one.
 //
 // work itself holds no permit. Waiting at the gate therefore occupies none of
-// the concurrency limit — a paused pipeline is not a busy one — and the
-// permits are taken further down, one per source; see [Loader.source].
+// the concurrency limit. Sources take permits further down and recheck the
+// gate after acquiring one, in case a pause began while they were queued.
 func (l *Loader) work(ctx context.Context, req Request, c plan.Chunk, now time.Time) ([]Kline, error) {
 	for pauses := 0; ; pauses++ {
 		if err := l.gate.wait(ctx); err != nil {
 			return nil, err
 		}
 
-		klines, err := l.ladder(ctx, req, c, now)
+		klines, err := l.ladder(ctx, req, c, now, pauses < maxPipelinePauses)
 		if err == nil {
 			if err := checkGap(klines, req, c, now); err != nil {
 				return nil, err
@@ -1049,8 +1080,8 @@ func (l *Loader) work(ctx context.Context, req Request, c plan.Chunk, now time.T
 // and gives it back before the next rung asks for one, so nothing here ever
 // holds a permit while waiting for another — a parent permit held across its
 // substitutes would be the nested-semaphore deadlock in a new costume.
-func (l *Loader) ladder(ctx context.Context, req Request, c plan.Chunk, now time.Time) ([]Kline, error) {
-	klines, err := l.source(ctx, req, c, now)
+func (l *Loader) ladder(ctx context.Context, req Request, c plan.Chunk, now time.Time, retry bool) ([]Kline, error) {
+	klines, err := l.source(ctx, req, c, now, retry)
 	if err == nil || !errors.Is(err, ErrNotAvailable) {
 		return klines, err
 	}
@@ -1067,7 +1098,7 @@ func (l *Loader) ladder(ctx context.Context, req Request, c plan.Chunk, now time
 	var out []Kline
 
 	for _, s := range subs {
-		part, err := l.ladder(ctx, req, s, now)
+		part, err := l.ladder(ctx, req, s, now, retry)
 		if err != nil {
 			return nil, err
 		}
@@ -1095,9 +1126,11 @@ func (l *Loader) ladder(ctx context.Context, req Request, c plan.Chunk, now time
 // here. It is held across the whole paginated read, including any wait the
 // REST cooldown imposes on its way in — see docs/architecture.md on why that
 // wait is bounded.
-func (l *Loader) source(ctx context.Context, req Request, c plan.Chunk, now time.Time) ([]Kline, error) {
+func (l *Loader) source(ctx context.Context, req Request, c plan.Chunk, now time.Time, retry bool) ([]Kline, error) {
 	if agg, isArchive := aggregationFor(c.Kind); isArchive {
-		return l.cache.klines(ctx,
+		return l.cache.klinesWithCompletion(ctx, func(err error) error {
+			return l.completeSource(ctx, err, retry)
+		},
 			archiveRef{
 				Market:   req.Market,
 				Symbol:   req.Symbol,
@@ -1109,7 +1142,7 @@ func (l *Loader) source(ctx context.Context, req Request, c plan.Chunk, now time
 	}
 
 	if c.Kind == plan.KindRESTRange {
-		release, err := l.sem.hold(ctx)
+		release, err := l.holdSource(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1130,7 +1163,26 @@ func (l *Loader) source(ctx context.Context, req Request, c plan.Chunk, now time
 
 // pause decides whether err is worth slowing the whole pipeline for, and does
 // it. It reports whether the chunk should be tried again.
+// completeSource publishes an eligible leader's pause before its permit is
+// released. An exhausted leader leaves the decision to each live joiner.
+func (l *Loader) completeSource(ctx context.Context, err error, retry bool) error {
+	if retry && l.pause(ctx, err) {
+		return &publishedPauseError{err}
+	}
+	return err
+}
+
+// publishedPauseError preserves the original error while preventing its leader from
+// extending the same pause again after releasing the source permit.
+type publishedPauseError struct{ error }
+
+func (e *publishedPauseError) Unwrap() error { return e.error }
+
 func (l *Loader) pause(ctx context.Context, err error) bool {
+	var published *publishedPauseError
+	if errors.As(err, &published) {
+		return true
+	}
 	if !errors.Is(err, ErrRateLimited) || errors.Is(err, ErrIPBanned) {
 		return false
 	}

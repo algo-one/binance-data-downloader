@@ -337,8 +337,9 @@ registered its deduplication entry *after* taking a concurrency permit, so a
 saturated pool let several tasks past the check before any of them registered
 and the same month downloaded several times over. Stage 7's bounded pool sits
 outside this, never between the check and the work: the concurrency permit is
-taken inside the one shared load, after every caller has registered or joined,
-so a joiner holds no permit and a full pool cannot keep it from joining.
+taken inside the one shared load after its key is registered. The callback can
+start before later callers join; each joins under a briefly held mutex, so a
+joiner holds no permit and a full pool cannot keep it from joining.
 
 Waiters receive a copy of the candles rather than the slice itself. Stage 7
 merges and trims ranges in place, and one caller's trim writing through into

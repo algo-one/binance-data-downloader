@@ -808,10 +808,11 @@ mean twenty times what it says.
 worded as "registration happens before the limit is acquired", which describes
 the shape of the bug it came from: the ported implementation checked, then took a
 permit, then registered, so a saturated pool let several tasks through the gap.
-Here the check, the registration and the work are all inside `singleflight`,
-which holds its own lock across them — so nothing can come between them, and the
-permit is taken inside the shared load, after registration, so a full pool
-cannot keep a second caller from joining. `TestConcurrentRequestsFetchAnArchiveOnce`
+`singleflight` registers the key under its mutex, then runs the shared load
+in a goroutine after releasing that mutex. Later callers briefly take the mutex
+to join even while the load is working. The load takes its permit after the
+leader registered; it need not wait for later joiners, and a full pool cannot
+keep them from joining. `TestConcurrentRequestsFetchAnArchiveOnce`
 saturates the pool deliberately, holding the first archive request open in the
 server until all eight callers have queued behind it, because a test that merely
 starts eight goroutines passes just as happily when the deduplication is missing.
@@ -822,7 +823,10 @@ backoff, so a 429 that survives is not a statement about one request — it says
 the pool is too wide or the range too large, and only the layer holding the pool
 can act on that. For the bucket, a shared gate closes for the server's own
 `Retry-After`, clamped to `[1 s, 60 s]` and never shortened by a second worker
-hitting the same 429, and the chunk is retried at most twice. For the REST
+hitting the same 429, and the chunk is retried at most twice. An eligible
+archive load publishes its pause before releasing its work permit; a queued
+source rechecks the gate after acquiring a permit and releases it while waiting.
+An exhausted leader leaves the retry decision to each caller. For the REST
 endpoint the holding back is already done by the REST cooldown, which governs
 REST requests only, so the gate stays open and archive downloads carry on: a
 throttle whose cooldown waits (60 s or less) has its chunk retried at most twice,

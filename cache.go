@@ -310,6 +310,12 @@ func (c *cache) paths(ref archiveRef) (cachePaths, error) {
 // depends on the good behaviour of other callers is a hang waiting for the
 // right workload.
 func (c *cache) klines(ctx context.Context, ref archiveRef, spec decodeSpec) ([]Kline, error) {
+	return c.klinesWithCompletion(ctx, nil, ref, spec)
+}
+
+// klinesWithCompletion lets the leader publish a throttle before releasing its
+// permit. Joiners receive the same wrapped error and retain their own budgets.
+func (c *cache) klinesWithCompletion(ctx context.Context, complete func(error) error, ref archiveRef, spec decodeSpec) ([]Kline, error) {
 	p, err := c.paths(ref)
 	if err != nil {
 		return nil, err
@@ -373,7 +379,11 @@ func (c *cache) klines(ctx context.Context, ref archiveRef, spec decodeSpec) ([]
 			// The result crosses back as `any`, which is Go's empty interface:
 			// a value of any type at all. It is what a library written before
 			// generics has to use, and the type assertion below is the price.
-			return c.load(ctx, ref, spec, p)
+			klines, err := c.load(ctx, ref, spec, p)
+			if err != nil && complete != nil {
+				err = complete(err)
+			}
+			return klines, err
 		})
 
 		// DoChan has returned, so this caller is registered — as the leader
