@@ -1,0 +1,465 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:sf:execution:v1",
+  "title": "sf compatibility-1 execution actions and receipts",
+  "description": "data.execution of the execution commands carries at most one action from this closed union; unknown variants or fields are errors. Native receipts are what the coordinator submits to execution-observe; external receipts are adapter-tagged blobs whose portable summary is all status and history read.",
+  "$defs": {
+    "group": {
+      "description": "Prepared launch group. Older groups use their shared profile entry.",
+      "type": "object",
+      "required": ["id", "profile"],
+      "properties": {
+        "id": { "type": "string" },
+        "profile": { "type": "string", "pattern": "^P-[0-9a-f]{12}$" },
+        "profile_blob": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Immutable group profile blob. Its profile_hash matches the hash for profile in the shared profiles map."
+        }
+      }
+    },
+    "attempt-summary": {
+      "description": "Portable attempt view in status and execution commands. The launch fields are present for prepared attempts on current assignments.",
+      "type": "object",
+      "required": ["attempt", "group"],
+      "dependentRequired": {
+        "launch_header": ["launch_announcement"],
+        "launch_announcement": ["launch_header"]
+      },
+      "properties": {
+        "attempt": { "type": "string" },
+        "group": { "type": "string" },
+        "launch_header": {
+          "type": "string",
+          "description": "One header per group with scope, round, dispute verification or writer operation, backend and source, and coordinator harness. Absent harness evidence reads coordinator unknown."
+        },
+        "launch_announcement": {
+          "type": "string",
+          "description": "Worker line: worker  harness (source) · model (source) · effort (source). Unset fields read harness default (unset); set fields for a missing legacy worker row use source unknown."
+        }
+      }
+    },
+    "action": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/native-call"
+        },
+        {
+          "$ref": "#/$defs/wait"
+        },
+        {
+          "$ref": "#/$defs/question"
+        },
+        {
+          "$ref": "#/$defs/result-ready"
+        },
+        {
+          "$ref": "#/$defs/blocked"
+        },
+        {
+          "$ref": "#/$defs/settled"
+        }
+      ]
+    },
+    "native-call": {
+      "description": "Perform exactly this native tool call and report its receipt to execution-observe.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "action",
+        "attempt",
+        "purpose",
+        "tool",
+        "variant",
+        "arguments"
+      ],
+      "properties": {
+        "action": {
+          "const": "native-call"
+        },
+        "attempt": {
+          "type": "string"
+        },
+        "purpose": {
+          "enum": [
+            "start",
+            "stop",
+            "reply",
+            "release"
+          ]
+        },
+        "tool": {
+          "type": "string"
+        },
+        "variant": {
+          "type": "string"
+        },
+        "arguments": {
+          "type": "object",
+          "description": "Exact tool arguments built by trusted code."
+        }
+      }
+    },
+    "wait": {
+      "description": "Wait for completion as named; observe means call execution-observe again.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "action",
+        "attempt",
+        "via"
+      ],
+      "properties": {
+        "action": {
+          "const": "wait"
+        },
+        "attempt": {
+          "type": "string"
+        },
+        "via": {
+          "enum": [
+            "tool",
+            "notification",
+            "foreground",
+            "observe"
+          ]
+        },
+        "tool": {
+          "type": "string",
+          "description": "Only with via tool."
+        },
+        "arguments": {
+          "type": "object",
+          "description": "Only with via tool."
+        }
+      }
+    },
+    "question": {
+      "description": "A worker question; only the coordinator answers, through execution-reply.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "action",
+        "attempt",
+        "question",
+        "text"
+      ],
+      "properties": {
+        "action": {
+          "const": "question"
+        },
+        "attempt": {
+          "type": "string"
+        },
+        "question": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "result-ready": {
+      "description": "The attempt completed under the current guard; publish its result through the existing result protocol.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "action",
+        "attempt",
+        "assignment",
+        "result_path"
+      ],
+      "properties": {
+        "action": {
+          "const": "result-ready"
+        },
+        "attempt": {
+          "type": "string"
+        },
+        "assignment": {
+          "type": "string"
+        },
+        "result_path": {
+          "type": "string"
+        }
+      }
+    },
+    "blocked": {
+      "description": "Nothing further happens without the named step or an owner decision.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "action",
+        "category",
+        "reason"
+      ],
+      "properties": {
+        "action": {
+          "const": "blocked"
+        },
+        "attempt": {
+          "type": "string"
+        },
+        "category": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "next": {
+          "type": "string",
+          "description": "A command name."
+        }
+      }
+    },
+    "settled": {
+      "description": "The attempt is terminal. Observation of a completed dispute verifier also records acceptance or rejection of its current result.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "action",
+        "attempt",
+        "state",
+        "release"
+      ],
+      "properties": {
+        "action": {
+          "const": "settled"
+        },
+        "attempt": {
+          "type": "string"
+        },
+        "state": {
+          "enum": [
+            "completed",
+            "failed",
+            "stopped",
+            "abandoned"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "description": "When present, explains why the second opinion is unavailable."
+        },
+        "release": {
+          "enum": [
+            "none",
+            "pending",
+            "released",
+            "unknown",
+            "unsupported"
+          ]
+        }
+      }
+    },
+    "native-receipt": {
+      "description": "At most 64 KiB. status refused means no effects; launched needs the handle.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "attempt",
+        "purpose",
+        "tool",
+        "status",
+        "evidence"
+      ],
+      "properties": {
+        "attempt": {
+          "type": "string"
+        },
+        "purpose": {
+          "enum": [
+            "start",
+            "stop",
+            "reply",
+            "release"
+          ]
+        },
+        "tool": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_.-]{0,63}$"
+        },
+        "handle": {
+          "type": "string",
+          "pattern": "^[\\x21-\\x7e]{1,256}$"
+        },
+        "status": {
+          "enum": [
+            "launched",
+            "completed",
+            "failed",
+            "stopped",
+            "refused",
+            "unknown"
+          ]
+        },
+        "effective": {
+          "$ref": "#/$defs/target"
+        },
+        "evidence": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      }
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "harness": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "effort": {
+          "type": "string"
+        }
+      }
+    },
+    "summary": {
+      "description": "Portable receipt summary (at most 1 KiB).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "type": "string"
+        },
+        "handle": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "at": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 256
+        }
+      }
+    },
+    "worker-ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "backend",
+        "version",
+        "data"
+      ],
+      "properties": {
+        "backend": {
+          "type": "string"
+        },
+        "version": {
+          "type": "integer"
+        },
+        "data": {
+          "type": "object",
+          "description": "Opaque backend data, decoded only by its adapter."
+        }
+      }
+    },
+    "external-receipt": {
+      "description": "An external driver's typed receipt, stored as an immutable blob.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "effects",
+        "summary"
+      ],
+      "properties": {
+        "ref": {
+          "$ref": "#/$defs/worker-ref"
+        },
+        "effects": {
+          "enum": [
+            "none",
+            "unknown"
+          ]
+        },
+        "summary": {
+          "$ref": "#/$defs/summary"
+        },
+        "question": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "text"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string",
+              "maxLength": 4096
+            },
+            "options": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "release": {
+          "enum": [
+            "released",
+            "pending",
+            "unknown"
+          ]
+        },
+        "effective": {
+          "$ref": "#/$defs/target"
+        },
+        "data": {
+          "description": "Adapter-tagged data, at most 64 KiB with the receipt."
+        }
+      }
+    },
+    "late-receipt": {
+      "description": "receipts/<attempt>/<call>.json: written once by an owner whose guard was revoked during the call; non-authoritative evidence adopted by the next owner.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "attempt",
+        "call",
+        "guard",
+        "purpose",
+        "receipt"
+      ],
+      "properties": {
+        "attempt": {
+          "type": "string"
+        },
+        "call": {
+          "type": "string",
+          "pattern": "^C-[0-9a-f]{48}$"
+        },
+        "guard": {
+          "type": "string"
+        },
+        "purpose": {
+          "type": "string"
+        },
+        "receipt": {
+          "$ref": "#/$defs/external-receipt"
+        }
+      }
+    }
+  },
+  "$ref": "#/$defs/action"
+}

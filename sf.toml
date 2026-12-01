@@ -1,0 +1,104 @@
+# Configuration format version; must be 1.
+version = 1
+
+# Directory for generated workflow records, relative to the project root.
+records = ".sf"
+
+# Optional project-owned guide to changes requiring owner approval.
+# [approvals]
+# prompt = "sf-prompts/approvals.md"
+
+# Optional local invocation diagnostics; ignore the destination directory in Git.
+# [diagnostics]
+# enabled = true
+# path = ".sf-diagnostics/events.jsonl"
+
+[execution]
+backend = "native"
+
+# Optional harness preference and per-harness defaults. Worker tables override
+# role tables, which override these defaults. See reference/cli.md in any sf skill.
+# [execution.defaults]
+# harness = "codex"
+# [execution.models.codex]
+# model = "gpt-6.1-sol"
+# effort = "medium"
+# [execution.models.claude-code]
+# model = "opus"
+# effort = "medium"
+# Roles: general-reviewer, specialist-reviewer, implementer, fixer.
+# [execution.roles.fixer]
+# harness = "claude-code"
+# claude-code = { effort = "high" }
+
+[plan]
+# Review rounds allowed for each new plan review scope (1–10).
+review_rounds = 3
+# Uncomment to let the coordinator choose specialists per review (default
+# "configured"); also under [build] and [review]. Each candidate then needs
+# select_when, and required = true keeps a specialist on every auto team.
+# specialists = "auto"
+# max_auto_specialists = 2
+
+# Optional writing guidance. Default loads automatically; name optional guides
+# with sf-plan create or revise --guidance frontend,backend.
+# [plan.guidance]
+# default = "sf-prompts/plan/default.md"
+# frontend = "sf-prompts/plan/frontend.md"
+# backend = "sf-prompts/plan/backend.md"
+
+# Reviewer setup guide: reference/configuring.md in any installed sf skill.
+
+# [plan.general]
+# prompt = "sf-prompts/plan/general-reviewer.md"
+# codex = { effort = "high" }
+
+# Uncomment to add a specialist plan reviewer.
+# The prompt must point to an existing Markdown file in this project.
+# [plan.reviewers.security]
+# prompt = "sf-reviewers/plan/security.md"
+# select_when = "the plan touches authentication, secrets or untrusted input"
+
+[build]
+# Review rounds allowed for each new implementation review scope (1–10).
+review_rounds = 3
+# specialists = "auto"
+# max_auto_specialists = 2
+
+# Optional task guidance; omission uses each bundled default.
+# [build.implementer]
+# prompt = "sf-prompts/build/implementer.md"
+# codex = { effort = "high" }
+# [build.fixer]
+# prompt = "sf-prompts/build/fixer.md"
+# claude-code = { effort = "xhigh" }
+
+# [build.general]
+# prompt = "sf-prompts/build/general-reviewer.md"
+# codex = { effort = "high" }
+
+# Uncomment whole tables to add build specialists. A required specialist stays
+# on every auto team; an opt_in specialist leaves the default team and runs only
+# when named with --reviewers. A reviewer cannot set both.
+# [build.reviewers.security]
+# prompt = "sf-reviewers/build/security.md"
+# harness = "codex"
+# codex = { model = "gpt-6-astra", effort = "xhigh" }
+# select_when = "authentication, secrets or untrusted input change"
+# required = true
+# [build.reviewers.data-integrity]
+# prompt = "sf-reviewers/build/data-integrity.md"
+# select_when = "migrations or persistent data change"
+# opt_in = true
+
+# sf-review has no review rounds; it accepts team and reviewer settings.
+# [review]
+# specialists = "auto"
+# max_auto_specialists = 2
+# [review.general]
+# prompt = "sf-prompts/review/general-reviewer.md"
+# codex = { effort = "high" }
+
+# [review.reviewers.security]
+# prompt = "sf-reviewers/review/security.md"
+# select_when = "authentication, secrets or untrusted input are in scope"

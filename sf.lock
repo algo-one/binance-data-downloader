@@ -1,0 +1,808 @@
+{
+  "lock_schema": 1,
+  "version": "0.1.0-dev.20261130225048",
+  "fingerprint": "b4d265c3940a7c6e25094432a77b5047578a6112621dbbc612b7dd11dc7b2cac",
+  "cli_compat": 1,
+  "record_schema": 1,
+  "harnesses": [
+    "claude-code",
+    "codex"
+  ],
+  "skills": [
+    "build",
+    "plan",
+    "review"
+  ],
+  "files": [
+    {
+      "path": ".agents/skills/sf-build/SKILL.md",
+      "sha256": "bb87be0301387ee7d8409399757b6adf9d4c390956533dd5ed041faf7746893a",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-build/reference/cli.md",
+      "sha256": "2ab57afc3cf5af0b2be9dc50e6183e9ee73aea844094896b1cf26d436ff7be4e",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-build/reference/configuring.md",
+      "sha256": "153efec4638f55275859654380a94d8c4ae4f352b31a91b7743b1e8b43638ff9",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-build/reference/execution-v1.schema.json",
+      "sha256": "c8051313bef3a6e2889dd4eb7dfcf15e7059a8ae3c5571e6b84d6303d0ab719e",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-build/reference/input-v1.schema.json",
+      "sha256": "4863f9171a89c638c3f22f8d39d5deaefeb27b3a20d70803befb319c9740b746",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-build/reference/state-format.md",
+      "sha256": "1022d59a63852efa68d64851477b8dfbec297e71c2791aacb51ca850fd3e5d3e",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-build/shared/advice.md",
+      "sha256": "d9679ea05c480fbcf6fa18bb7d90cc1099411b488ab7f262db84057a4e3bfa2e",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-build/shared/approvals.md",
+      "sha256": "13691cba51f48e4660b7fa5ca4193b0350f0ab560a9053e9ee1b3cb2086387e1",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-build/shared/auto-selection.md",
+      "sha256": "42d20e5d48e120d5e18354ef6186266847ddd63b8dac24e56c1b923295e5f09e",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-build/shared/baseline.md",
+      "sha256": "713a7236cf35c7c6017f1542db8f1e21aaa2189cbe3869666e180268dd06f013",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-build/shared/code-reviewer.md",
+      "sha256": "a016deb742925c9f50cabd60b50a6485592607d8904d6dd5f40365d5f82acf84",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-build/shared/code-writer.md",
+      "sha256": "5682a75e3bcd07f9607a037360581044141a5f2aefd2f24329352254c80835ae",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-build/shared/configuration.md",
+      "sha256": "c3be91aeef1b1a2d102318199d6cdeaafba9d5b3135ee2309548a0600a09bd6f",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-build/shared/dispute-verifier.md",
+      "sha256": "61c138393bd67c31587ea230fa6c78c1328b817fbd4c81b8ee8d0b3a8e292c45",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-build/shared/disputed-findings.md",
+      "sha256": "c9a3dfe0b9107a461a4fcfc75e75b2f1f831d6f7a3165c05ff8af50a04336b7b",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-build/shared/examples.md",
+      "sha256": "789ee02ecdb863ff2ff574510cbf89c61a1a5abd1847c6e5e68d3bb241feeb1e",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-build/shared/execution.md",
+      "sha256": "1119098c937fa130f6eadd6c0e21a300c33a4f6f5f1c177b87a9f1d33f95b39a",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-build/shared/fixer.md",
+      "sha256": "eee34c0dc6eaf00502972f2af24d97b780ad0fe13d1c4e11ca8f956682033c12",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-build/shared/fixes.md",
+      "sha256": "4b79cfa48b85960c3d8a598c4b643e83f0a5cdf102f9da005ac4a9e7d05a63ff",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-build/shared/general.md",
+      "sha256": "71ed3fa26cc31cb8d604f60b35baa7bf1b91c63c65232fbd4dcb13ed94af3a78",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-build/shared/help.md",
+      "sha256": "10970267bb96f4c24c007249f96276dea86e3f521faafda53d76c5ac9c8e8c13",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-build/shared/implementer.md",
+      "sha256": "c3418c89f0cd8284be063f5987a83a884e892f93ec3e240258c4b89bb777c255",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-build/shared/integrate.md",
+      "sha256": "25792137c25d2ca22209139bea03b13dd34647d2e0366de386986f1174207bed",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-build/shared/ownership.md",
+      "sha256": "0e5e1947b4fc975ae154d1730567712d1a767d3a8a1c505b4f46f2eb48a755f3",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-build/shared/plan-file.md",
+      "sha256": "ff3748f22a6d2862390732526a3c0b4877551323c6b1afa95a2ad63c7a8b9372",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-build/shared/recover.md",
+      "sha256": "501c34312502d2384960e2ab3733c44ca27777b3df8445acb61b4f736bf26a5a",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-build/shared/stages.md",
+      "sha256": "c72f728c58273d1abe611fee17b0bdc7eaeedad6dbc41ef6a885306e4d314bf6",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-build/shared/workflow.md",
+      "sha256": "bb9609ee7a25f23f5950cc097d4e62854e95468f7d68d9ff5ed4b683d37eebb2",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-plan/SKILL.md",
+      "sha256": "c319db2564ded6a32029b3590dcb81e5466e2d2a14c0bcbd56ba526fa11e883f",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-plan/reference/cli.md",
+      "sha256": "ac4424650b373217947b55f739186c1f198ec13e54cdd0e3ae715d92a8c7b1b3",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-plan/reference/configuring.md",
+      "sha256": "4d5620d8208129ab62c5e9e5cefadc37f358f2eaa1bf8848691bb538b26e529a",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-plan/reference/execution-v1.schema.json",
+      "sha256": "c8051313bef3a6e2889dd4eb7dfcf15e7059a8ae3c5571e6b84d6303d0ab719e",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-plan/reference/input-v1.schema.json",
+      "sha256": "4863f9171a89c638c3f22f8d39d5deaefeb27b3a20d70803befb319c9740b746",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-plan/reference/state-format.md",
+      "sha256": "1022d59a63852efa68d64851477b8dfbec297e71c2791aacb51ca850fd3e5d3e",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-plan/shared/adopt.md",
+      "sha256": "0d87ac8d766b92611d2bc62c8c8c4f8d5f0d4c69a4bf5c22623d07ab6949bb6b",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-plan/shared/auto-selection.md",
+      "sha256": "42d20e5d48e120d5e18354ef6186266847ddd63b8dac24e56c1b923295e5f09e",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-plan/shared/configuration.md",
+      "sha256": "c3be91aeef1b1a2d102318199d6cdeaafba9d5b3135ee2309548a0600a09bd6f",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-plan/shared/continue-run.md",
+      "sha256": "03d9b9165123562eb39b217a2ddbd56ff9749fd57f063fc74b70469a19bb86ec",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-plan/shared/examples.md",
+      "sha256": "db442a1c892b89740e06a23abf5f3680c4141a1a02fd0b797c7f8f70000e73ce",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-plan/shared/execution.md",
+      "sha256": "1119098c937fa130f6eadd6c0e21a300c33a4f6f5f1c177b87a9f1d33f95b39a",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-plan/shared/general.md",
+      "sha256": "437225ff38aaec8ca2bc98ff8d9089e8de9ab020e4fd322e8f3519b7fcfff026",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-plan/shared/help.md",
+      "sha256": "6106e5b6f6811376dacdf2bde85d281d49823fb8d49b2496ed1a191e3e64667f",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-plan/shared/input-readiness.md",
+      "sha256": "5ea84f3bef62ed7da2685353c2fef23b138251ad60ae3075f98aae9d9c93e67e",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-plan/shared/ownership.md",
+      "sha256": "0e5e1947b4fc975ae154d1730567712d1a767d3a8a1c505b4f46f2eb48a755f3",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-plan/shared/plan-example-cross-component.md",
+      "sha256": "373aaab85a485adbf953da2848446a8eb7e916f8753bf4e00b99eeee91f7786d",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-plan/shared/plan-example-small.md",
+      "sha256": "10826e274369c30c6d50c5ee9aedad1fc7c7ab52e1aff38c44da65abf7148f75",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-plan/shared/plan-example-staged.md",
+      "sha256": "3b4d149467f138dba06c3cf886eb5c362b79b26afe9c1a181a252b7926dd2b21",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-plan/shared/plan-reviewer.md",
+      "sha256": "73fbbccd92bdb8244a0f60beea47feebeb7ccff7a08f96028346020b6fc2c957",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-plan/shared/plan-writing.md",
+      "sha256": "d69db84ae49e611a2d65eafbd6225d6bacd29d658c65a12640e3e06a40844fb5",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-plan/shared/reassess.md",
+      "sha256": "62b879fe579b1dc3afb9959bbaa3212155edfc3768aca13c0e6b11fb1182e049",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-plan/shared/recover.md",
+      "sha256": "501c34312502d2384960e2ab3733c44ca27777b3df8445acb61b4f736bf26a5a",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-plan/shared/revision.md",
+      "sha256": "2355396c0c0c953d3d36088b97637dc4934ed4fa8b8bef1568646fd62bc4bac3",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-plan/shared/workflow.md",
+      "sha256": "fccfb2861f34ef1772f01b433f9752097fa0f3614984a044af30ea5058b20905",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-review/SKILL.md",
+      "sha256": "7e3f261bfb0e492b232bac665c8ff0ccd4d1594b4af4398ad386f305d68887e7",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-review/reference/cli.md",
+      "sha256": "ac4424650b373217947b55f739186c1f198ec13e54cdd0e3ae715d92a8c7b1b3",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-review/reference/configuring.md",
+      "sha256": "f5063536cc5e3a613a582f47e2af3d8ac85bafe424eb8ab9389588ab3b861b3c",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-review/reference/execution-v1.schema.json",
+      "sha256": "c8051313bef3a6e2889dd4eb7dfcf15e7059a8ae3c5571e6b84d6303d0ab719e",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-review/reference/input-v1.schema.json",
+      "sha256": "4863f9171a89c638c3f22f8d39d5deaefeb27b3a20d70803befb319c9740b746",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-review/reference/state-format.md",
+      "sha256": "1022d59a63852efa68d64851477b8dfbec297e71c2791aacb51ca850fd3e5d3e",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-review/shared/auto-selection.md",
+      "sha256": "42d20e5d48e120d5e18354ef6186266847ddd63b8dac24e56c1b923295e5f09e",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-review/shared/configuration.md",
+      "sha256": "c3be91aeef1b1a2d102318199d6cdeaafba9d5b3135ee2309548a0600a09bd6f",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-review/shared/examples.md",
+      "sha256": "61acbdc7f3533318673e27b1699ef7ba94c2f1c11b76f7b453daa1da1866eb30",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-review/shared/execution.md",
+      "sha256": "1119098c937fa130f6eadd6c0e21a300c33a4f6f5f1c177b87a9f1d33f95b39a",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-review/shared/general.md",
+      "sha256": "b831d797944af62ba0baeff57b21123945bbe099b14ddff6f7c74f4aa661276a",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-review/shared/help.md",
+      "sha256": "ca05d686b4b25776c8c40925b7ace2a53327fde411b245ace3b629633cdf7719",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-review/shared/ownership.md",
+      "sha256": "0e5e1947b4fc975ae154d1730567712d1a767d3a8a1c505b4f46f2eb48a755f3",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-review/shared/recover.md",
+      "sha256": "501c34312502d2384960e2ab3733c44ca27777b3df8445acb61b4f736bf26a5a",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-review/shared/restart.md",
+      "sha256": "cb6776f9998967d13ff7b6db2adb5a4f0f93a99c0af25b45ab02a604bd798d0c",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-review/shared/reviewer.md",
+      "sha256": "4757d9253642c8d9ec41483c8af95c045f1ea041268969c4660f04e566066d3c",
+      "mode": "0644"
+    },
+    {
+      "path": ".agents/skills/sf-review/shared/workflow.md",
+      "sha256": "94ec9aa71a0fb269ce8a45296dd18bb020b96b7dc557ec4378757b3904e4a1ad",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/agents/sf-code-dispute-verifier.md",
+      "sha256": "44c24e96f0cc1efe33bf7704ebb9c8a8e696027bfee33e69d17fba0ee7170b41",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/agents/sf-code-fixer.md",
+      "sha256": "dd68b9b0f369844a5b2452a9b5bef964e94af330ca6a282beb1035af58750956",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/agents/sf-code-general.md",
+      "sha256": "cef527f3bc6165da46e380df230c155e1804b248947a7156192d55bcac464bb1",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/agents/sf-code-implementer.md",
+      "sha256": "9f233c0bc5a35d5aef1e2a39ad9560e74e7b978e1790a09de77e9e01e2c724f2",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/agents/sf-code-specialist.md",
+      "sha256": "cb2922f5e444c46cf116ac4c5086a30a1d67e21a4d424a60869d929a7a46f888",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/agents/sf-plan-general.md",
+      "sha256": "84426b478e17a678e8681223a0dee734b0d0f0a22c5dd9ff3c443b22617f9557",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/agents/sf-plan-specialist.md",
+      "sha256": "ffd363674f757f0bb4673dc11a5b405398d20e18ae378c1cbb11afd45d0b3f4b",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/agents/sf-review-general.md",
+      "sha256": "407015f722644260d16a29512563b7f4ec2c07d344ccfb6058650e942ec3461f",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/agents/sf-review-specialist.md",
+      "sha256": "b811e42127041f5a80c5cf9156f7314ce2ec55448302a749e6e5f24af573c48f",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-build/SKILL.md",
+      "sha256": "d37cf5551c2eb2100f4cdf701925acb941bcfc923009a062ba9c029b4eff4825",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-build/reference/cli.md",
+      "sha256": "2ab57afc3cf5af0b2be9dc50e6183e9ee73aea844094896b1cf26d436ff7be4e",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-build/reference/configuring.md",
+      "sha256": "153efec4638f55275859654380a94d8c4ae4f352b31a91b7743b1e8b43638ff9",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-build/reference/execution-v1.schema.json",
+      "sha256": "c8051313bef3a6e2889dd4eb7dfcf15e7059a8ae3c5571e6b84d6303d0ab719e",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-build/reference/input-v1.schema.json",
+      "sha256": "4863f9171a89c638c3f22f8d39d5deaefeb27b3a20d70803befb319c9740b746",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-build/reference/state-format.md",
+      "sha256": "1022d59a63852efa68d64851477b8dfbec297e71c2791aacb51ca850fd3e5d3e",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-build/shared/advice.md",
+      "sha256": "d9679ea05c480fbcf6fa18bb7d90cc1099411b488ab7f262db84057a4e3bfa2e",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-build/shared/approvals.md",
+      "sha256": "13691cba51f48e4660b7fa5ca4193b0350f0ab560a9053e9ee1b3cb2086387e1",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-build/shared/auto-selection.md",
+      "sha256": "42d20e5d48e120d5e18354ef6186266847ddd63b8dac24e56c1b923295e5f09e",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-build/shared/baseline.md",
+      "sha256": "713a7236cf35c7c6017f1542db8f1e21aaa2189cbe3869666e180268dd06f013",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-build/shared/code-reviewer.md",
+      "sha256": "a016deb742925c9f50cabd60b50a6485592607d8904d6dd5f40365d5f82acf84",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-build/shared/code-writer.md",
+      "sha256": "5682a75e3bcd07f9607a037360581044141a5f2aefd2f24329352254c80835ae",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-build/shared/configuration.md",
+      "sha256": "c3be91aeef1b1a2d102318199d6cdeaafba9d5b3135ee2309548a0600a09bd6f",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-build/shared/dispute-verifier.md",
+      "sha256": "61c138393bd67c31587ea230fa6c78c1328b817fbd4c81b8ee8d0b3a8e292c45",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-build/shared/disputed-findings.md",
+      "sha256": "c9a3dfe0b9107a461a4fcfc75e75b2f1f831d6f7a3165c05ff8af50a04336b7b",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-build/shared/examples.md",
+      "sha256": "789ee02ecdb863ff2ff574510cbf89c61a1a5abd1847c6e5e68d3bb241feeb1e",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-build/shared/execution.md",
+      "sha256": "1119098c937fa130f6eadd6c0e21a300c33a4f6f5f1c177b87a9f1d33f95b39a",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-build/shared/fixer.md",
+      "sha256": "eee34c0dc6eaf00502972f2af24d97b780ad0fe13d1c4e11ca8f956682033c12",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-build/shared/fixes.md",
+      "sha256": "4b79cfa48b85960c3d8a598c4b643e83f0a5cdf102f9da005ac4a9e7d05a63ff",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-build/shared/general.md",
+      "sha256": "71ed3fa26cc31cb8d604f60b35baa7bf1b91c63c65232fbd4dcb13ed94af3a78",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-build/shared/help.md",
+      "sha256": "10970267bb96f4c24c007249f96276dea86e3f521faafda53d76c5ac9c8e8c13",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-build/shared/implementer.md",
+      "sha256": "c3418c89f0cd8284be063f5987a83a884e892f93ec3e240258c4b89bb777c255",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-build/shared/integrate.md",
+      "sha256": "25792137c25d2ca22209139bea03b13dd34647d2e0366de386986f1174207bed",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-build/shared/ownership.md",
+      "sha256": "0e5e1947b4fc975ae154d1730567712d1a767d3a8a1c505b4f46f2eb48a755f3",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-build/shared/plan-file.md",
+      "sha256": "ff3748f22a6d2862390732526a3c0b4877551323c6b1afa95a2ad63c7a8b9372",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-build/shared/recover.md",
+      "sha256": "501c34312502d2384960e2ab3733c44ca27777b3df8445acb61b4f736bf26a5a",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-build/shared/stages.md",
+      "sha256": "c72f728c58273d1abe611fee17b0bdc7eaeedad6dbc41ef6a885306e4d314bf6",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-build/shared/workflow.md",
+      "sha256": "bb9609ee7a25f23f5950cc097d4e62854e95468f7d68d9ff5ed4b683d37eebb2",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-plan/SKILL.md",
+      "sha256": "5e7de20d5dbf5b76cd37b095b9095d2ac2e7fa75d0230b2a4d6dcf4de53f5a69",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-plan/reference/cli.md",
+      "sha256": "ac4424650b373217947b55f739186c1f198ec13e54cdd0e3ae715d92a8c7b1b3",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-plan/reference/configuring.md",
+      "sha256": "4d5620d8208129ab62c5e9e5cefadc37f358f2eaa1bf8848691bb538b26e529a",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-plan/reference/execution-v1.schema.json",
+      "sha256": "c8051313bef3a6e2889dd4eb7dfcf15e7059a8ae3c5571e6b84d6303d0ab719e",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-plan/reference/input-v1.schema.json",
+      "sha256": "4863f9171a89c638c3f22f8d39d5deaefeb27b3a20d70803befb319c9740b746",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-plan/reference/state-format.md",
+      "sha256": "1022d59a63852efa68d64851477b8dfbec297e71c2791aacb51ca850fd3e5d3e",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-plan/shared/adopt.md",
+      "sha256": "0d87ac8d766b92611d2bc62c8c8c4f8d5f0d4c69a4bf5c22623d07ab6949bb6b",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-plan/shared/auto-selection.md",
+      "sha256": "42d20e5d48e120d5e18354ef6186266847ddd63b8dac24e56c1b923295e5f09e",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-plan/shared/configuration.md",
+      "sha256": "c3be91aeef1b1a2d102318199d6cdeaafba9d5b3135ee2309548a0600a09bd6f",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-plan/shared/continue-run.md",
+      "sha256": "03d9b9165123562eb39b217a2ddbd56ff9749fd57f063fc74b70469a19bb86ec",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-plan/shared/examples.md",
+      "sha256": "db442a1c892b89740e06a23abf5f3680c4141a1a02fd0b797c7f8f70000e73ce",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-plan/shared/execution.md",
+      "sha256": "1119098c937fa130f6eadd6c0e21a300c33a4f6f5f1c177b87a9f1d33f95b39a",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-plan/shared/general.md",
+      "sha256": "437225ff38aaec8ca2bc98ff8d9089e8de9ab020e4fd322e8f3519b7fcfff026",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-plan/shared/help.md",
+      "sha256": "6106e5b6f6811376dacdf2bde85d281d49823fb8d49b2496ed1a191e3e64667f",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-plan/shared/input-readiness.md",
+      "sha256": "5ea84f3bef62ed7da2685353c2fef23b138251ad60ae3075f98aae9d9c93e67e",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-plan/shared/ownership.md",
+      "sha256": "0e5e1947b4fc975ae154d1730567712d1a767d3a8a1c505b4f46f2eb48a755f3",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-plan/shared/plan-example-cross-component.md",
+      "sha256": "373aaab85a485adbf953da2848446a8eb7e916f8753bf4e00b99eeee91f7786d",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-plan/shared/plan-example-small.md",
+      "sha256": "10826e274369c30c6d50c5ee9aedad1fc7c7ab52e1aff38c44da65abf7148f75",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-plan/shared/plan-example-staged.md",
+      "sha256": "3b4d149467f138dba06c3cf886eb5c362b79b26afe9c1a181a252b7926dd2b21",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-plan/shared/plan-reviewer.md",
+      "sha256": "73fbbccd92bdb8244a0f60beea47feebeb7ccff7a08f96028346020b6fc2c957",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-plan/shared/plan-writing.md",
+      "sha256": "d69db84ae49e611a2d65eafbd6225d6bacd29d658c65a12640e3e06a40844fb5",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-plan/shared/reassess.md",
+      "sha256": "62b879fe579b1dc3afb9959bbaa3212155edfc3768aca13c0e6b11fb1182e049",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-plan/shared/recover.md",
+      "sha256": "501c34312502d2384960e2ab3733c44ca27777b3df8445acb61b4f736bf26a5a",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-plan/shared/revision.md",
+      "sha256": "2355396c0c0c953d3d36088b97637dc4934ed4fa8b8bef1568646fd62bc4bac3",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-plan/shared/workflow.md",
+      "sha256": "fccfb2861f34ef1772f01b433f9752097fa0f3614984a044af30ea5058b20905",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-review/SKILL.md",
+      "sha256": "a4bb86aeaa7ace4721923ee875fbb30e649f2e0e69b1cef7218ac9d4967917ef",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-review/reference/cli.md",
+      "sha256": "ac4424650b373217947b55f739186c1f198ec13e54cdd0e3ae715d92a8c7b1b3",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-review/reference/configuring.md",
+      "sha256": "f5063536cc5e3a613a582f47e2af3d8ac85bafe424eb8ab9389588ab3b861b3c",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-review/reference/execution-v1.schema.json",
+      "sha256": "c8051313bef3a6e2889dd4eb7dfcf15e7059a8ae3c5571e6b84d6303d0ab719e",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-review/reference/input-v1.schema.json",
+      "sha256": "4863f9171a89c638c3f22f8d39d5deaefeb27b3a20d70803befb319c9740b746",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-review/reference/state-format.md",
+      "sha256": "1022d59a63852efa68d64851477b8dfbec297e71c2791aacb51ca850fd3e5d3e",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-review/shared/auto-selection.md",
+      "sha256": "42d20e5d48e120d5e18354ef6186266847ddd63b8dac24e56c1b923295e5f09e",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-review/shared/configuration.md",
+      "sha256": "c3be91aeef1b1a2d102318199d6cdeaafba9d5b3135ee2309548a0600a09bd6f",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-review/shared/examples.md",
+      "sha256": "61acbdc7f3533318673e27b1699ef7ba94c2f1c11b76f7b453daa1da1866eb30",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-review/shared/execution.md",
+      "sha256": "1119098c937fa130f6eadd6c0e21a300c33a4f6f5f1c177b87a9f1d33f95b39a",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-review/shared/general.md",
+      "sha256": "b831d797944af62ba0baeff57b21123945bbe099b14ddff6f7c74f4aa661276a",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-review/shared/help.md",
+      "sha256": "ca05d686b4b25776c8c40925b7ace2a53327fde411b245ace3b629633cdf7719",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-review/shared/ownership.md",
+      "sha256": "0e5e1947b4fc975ae154d1730567712d1a767d3a8a1c505b4f46f2eb48a755f3",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-review/shared/recover.md",
+      "sha256": "501c34312502d2384960e2ab3733c44ca27777b3df8445acb61b4f736bf26a5a",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-review/shared/restart.md",
+      "sha256": "cb6776f9998967d13ff7b6db2adb5a4f0f93a99c0af25b45ab02a604bd798d0c",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-review/shared/reviewer.md",
+      "sha256": "4757d9253642c8d9ec41483c8af95c045f1ea041268969c4660f04e566066d3c",
+      "mode": "0644"
+    },
+    {
+      "path": ".claude/skills/sf-review/shared/workflow.md",
+      "sha256": "94ec9aa71a0fb269ce8a45296dd18bb020b96b7dc557ec4378757b3904e4a1ad",
+      "mode": "0644"
+    },
+    {
+      "path": ".codex/agents/sf-code-dispute-verifier.toml",
+      "sha256": "c05f312ed26ef240cf07b7a2e5319a2d728627229775588226c13b9ad50ed44f",
+      "mode": "0644"
+    },
+    {
+      "path": ".codex/agents/sf-code-fixer.toml",
+      "sha256": "2b5d25e116210bb0dc9a19c713deb22a0eb6dd3c96d115cc82ec0d9f7719abf1",
+      "mode": "0644"
+    },
+    {
+      "path": ".codex/agents/sf-code-general.toml",
+      "sha256": "7e96030f09b510465dbfe741fefc57c604fc95d5ba78187095380a41dd0c7f3c",
+      "mode": "0644"
+    },
+    {
+      "path": ".codex/agents/sf-code-implementer.toml",
+      "sha256": "ae42a70c229793a71cc4a90a7eec2fbbe381a81de237d6c390a43c429be154af",
+      "mode": "0644"
+    },
+    {
+      "path": ".codex/agents/sf-code-specialist.toml",
+      "sha256": "db3a4da621eedf32c66a5ef4685a197817609f1dbbca402662c375404b422c43",
+      "mode": "0644"
+    },
+    {
+      "path": ".codex/agents/sf-plan-general.toml",
+      "sha256": "57657a968c1b56bd2f7d0afba7838059c3e58cdb72aea21bbeab2527de64a925",
+      "mode": "0644"
+    },
+    {
+      "path": ".codex/agents/sf-plan-specialist.toml",
+      "sha256": "f54b6d925cc94f7e04e75b88e6e92fe06825dbc54d02defd96ce7aac97c26fa1",
+      "mode": "0644"
+    },
+    {
+      "path": ".codex/agents/sf-review-general.toml",
+      "sha256": "0f7c8b887a7c0d990ebbdfe53cb00da0de9f724de303dd4dac7ffe9a02fc7cfe",
+      "mode": "0644"
+    },
+    {
+      "path": ".codex/agents/sf-review-specialist.toml",
+      "sha256": "490d9c8fe0334d7ece9a6e2fd8d251476c53501fab4e698cbe3a1028ab9e1e7a",
+      "mode": "0644"
+    }
+  ]
+}

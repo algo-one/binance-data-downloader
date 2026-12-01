@@ -1,0 +1,1153 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "outcome": {
+      "type": "string"
+    },
+    "baseline": {
+      "type": "string"
+    },
+    "review_only": {
+      "type": "boolean"
+    },
+    "plan": {
+      "type": "string"
+    },
+    "plan_content": {
+      "type": "string",
+      "minLength": 1
+    },
+    "plan_guidance": {
+      "type": "array",
+      "description": "Ordered names of optional guides used to write plan_content. Omit to preserve saved names, or pass [] to select only the configured default. Adoption omits this field.",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^(?![dD][eE][fF][aA][uU][lL][tT]$)[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$"
+      }
+    },
+    "sources": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "stages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "goal",
+          "detail"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "goal": {
+            "type": "string"
+          },
+          "detail": {
+            "enum": [
+              "outline",
+              "detailed"
+            ]
+          },
+          "reviewers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "review": {
+      "$ref": "#/$defs/review"
+    },
+    "authority": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/provenance"
+      }
+    },
+    "required_checks": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "check": {
+      "$ref": "#/$defs/check"
+    },
+    "replacements": {
+      "description": "With team-change owner provenance, maps a role of the resolved team to the removed role it replaces for responsible-role verification.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "reviewers": {
+      "description": "On round or plan-round, the specialist IDs to select and save for this build or plan review; an empty array selects the general reviewer alone. Omit to reuse the saved selection.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "selection": {
+      "description": "On round or plan-round, the --reviewers mode and the coordinator's auto choice; see Automatic specialist selection in docs/cli.md. Refused together with reviewers.",
+      "$ref": "#/$defs/selection"
+    },
+    "result": {
+      "$ref": "#/$defs/result"
+    },
+    "responses": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/response"
+      }
+    },
+    "disposition": {
+      "$ref": "#/$defs/disposition"
+    },
+    "decision": {
+      "$ref": "#/$defs/decision"
+    },
+    "reassessment": {
+      "$ref": "#/$defs/reassessment"
+    },
+    "owner": {
+      "$ref": "#/$defs/provenance"
+    },
+    "assignment": {
+      "type": "string"
+    },
+    "evidence": {
+      "type": "string"
+    },
+    "operation": {
+      "enum": [
+        "record",
+        "implement",
+        "fix",
+        "review"
+      ]
+    },
+    "guard_id": {
+      "type": "string",
+      "description": "recover: the inspected public guard ID from status; empty when no guard is active."
+    },
+    "workers_stopped": {
+      "type": "boolean"
+    },
+    "inspected": {
+      "type": "boolean"
+    },
+    "extra_rounds": {
+      "type": "integer"
+    },
+    "into": {
+      "type": "string"
+    },
+    "expected_target": {
+      "type": "string"
+    },
+    "subsystem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "description",
+        "paths"
+      ],
+      "properties": {
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "paths": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "context": {
+          "type": "string"
+        },
+        "exclusions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "reviewers": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "prior_plan_review": {
+          "$ref": "#/$defs/review"
+        },
+        "selection": {
+          "description": "At establish or review-restart in auto mode: the mode, named IDs and the coordinator's choice. Refused together with reviewers.",
+          "$ref": "#/$defs/selection"
+        }
+      }
+    },
+    "no_dispatch": {
+      "type": "boolean",
+      "description": "guard-release of any guard: the non-attesting release in place of workers_stopped, accepted when no execution attempt was prepared or started under the guard. Needs concrete evidence, for a writer guard also that no writer was launched outside execution; refuses together with workers_stopped."
+    },
+    "execution": {
+      "$ref": "#/$defs/execution"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:sf:input:v1",
+  "$defs": {
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        },
+        "scope": {
+          "const": "single"
+        },
+        "recorder": {
+          "type": "string"
+        },
+        "request": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "target",
+        "scope",
+        "recorder",
+        "request"
+      ],
+      "description": "The CLI stamps the recording date; inputs omit it."
+    },
+    "snapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "head": {
+          "type": "string"
+        },
+        "tree": {
+          "type": "string"
+        },
+        "dirty": {
+          "type": "string",
+          "description": "Fingerprint of inspected uncommitted content; copy the complete snapshot returned by the CLI. Omitted for a clean snapshot."
+        },
+        "policy": {
+          "type": "string",
+          "description": "Fingerprint of the committed tree without approvals files; plan-review snapshots only. Copy the complete snapshot returned by the CLI."
+        }
+      },
+      "required": [
+        "head",
+        "tree"
+      ]
+    },
+    "review": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "enum": [
+            "never-requested",
+            "incomplete",
+            "stale",
+            "current-pass",
+            "requested"
+          ]
+        },
+        "evidence": {
+          "type": "string"
+        },
+        "outstanding": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "plan": {
+          "type": "string"
+        },
+        "inputs": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "status"
+      ]
+    },
+    "check": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "result": {
+          "enum": [
+            "passed",
+            "failed",
+            "skipped"
+          ]
+        },
+        "tree": {
+          "type": "string"
+        },
+        "context": {
+          "type": "string"
+        },
+        "evidence": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "command",
+        "result",
+        "tree",
+        "context",
+        "evidence"
+      ]
+    },
+    "finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "blocking": {
+          "type": "boolean"
+        },
+        "location": {
+          "type": "string"
+        },
+        "problem": {
+          "type": "string"
+        },
+        "consequence": {
+          "type": "string"
+        },
+        "evidence": {
+          "type": "string"
+        },
+        "duplicate_of": {
+          "type": "string"
+        },
+        "outcome": {
+          "type": "string"
+        },
+        "constraints": {
+          "type": "string"
+        },
+        "acceptance": {
+          "type": "string"
+        },
+        "decision": {
+          "type": "string"
+        },
+        "pre_existing": {
+          "type": "boolean",
+          "description": "Build review only: the cited code is unchanged since the build baseline."
+        },
+        "requirement": {
+          "type": "string",
+          "description": "Required on, and only on, a blocking pre_existing finding: the plan requirement that depends on the defect."
+        }
+      },
+      "required": [
+        "id",
+        "blocking",
+        "location",
+        "problem",
+        "consequence",
+        "evidence"
+      ]
+    },
+    "verification": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "finding": {
+          "type": "string"
+        },
+        "response": {
+          "type": "string"
+        },
+        "outcome": {
+          "enum": [
+            "verified",
+            "unresolved"
+          ]
+        },
+        "evidence": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "finding",
+        "response",
+        "outcome",
+        "evidence"
+      ]
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "assignment": {
+          "type": "string"
+        },
+        "context": {
+          "type": "string"
+        },
+        "outcome": {
+          "enum": [
+            "report",
+            "blocked",
+            "failed"
+          ]
+        },
+        "report": {
+          "type": "string"
+        },
+        "plan_delta": {
+          "enum": ["carry", "full"],
+          "description": "Required on the focused general plan reviewer's substantive report."
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/finding"
+          }
+        },
+        "verifications": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/verification"
+          }
+        }
+      },
+      "required": [
+        "assignment",
+        "context",
+        "outcome",
+        "report"
+      ],
+      "description": "A reviewer writes {\"result\": {...}} to its assignment's result_path. The CLI copies schema, work, scope, round, role and snapshot from the frozen assignment."
+    },
+    "response": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "finding": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "change",
+            "dispute"
+          ],
+          "description": "change: the finding was fixed; dispute: concrete evidence that it is wrong."
+        },
+        "text": {
+          "type": "string"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/snapshot"
+        }
+      },
+      "required": [
+        "finding",
+        "kind",
+        "text",
+        "snapshot"
+      ],
+      "description": "The CLI computes the response blob that verifications cite; inputs omit it."
+    },
+    "disposition": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "finding": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "withdrawal",
+            "risk-acceptance",
+            "duplicate"
+          ]
+        },
+        "evidence": {
+          "type": "string"
+        },
+        "role": {
+          "type": "string"
+        },
+        "owner": {
+          "$ref": "#/$defs/provenance"
+        },
+        "of": {
+          "type": "string",
+          "description": "Build review duplicate only: the primary finding this one is grouped under."
+        }
+      },
+      "required": [
+        "finding",
+        "kind",
+        "evidence"
+      ]
+    },
+    "decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "question": {
+          "type": "string"
+        },
+        "answer": {
+          "$ref": "#/$defs/provenance"
+        }
+      },
+      "required": [
+        "id",
+        "question"
+      ]
+    },
+    "reassessment": {
+      "description": "plan-reassess input: the delta assignment that plan-reassess-open returned. The CLI takes the reviewer from the assignment and the report from its result_path.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "assignment": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "assignment"
+      ]
+    },
+    "execution": {
+      "description": "Input of the execution commands; every other command refuses it. Which fields each command takes is documented in docs/cli.md (Execution commands).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "attempt": {
+          "type": "string",
+          "description": "The attempt an execution command acts on."
+        },
+        "group": {
+          "$ref": "#/$defs/group"
+        },
+        "capability": {
+          "$ref": "#/$defs/capability"
+        },
+        "receipt": {
+          "$ref": "#/$defs/native_receipt"
+        },
+        "reply": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "question",
+            "text"
+          ],
+          "properties": {
+            "question": {
+              "type": "string",
+              "minLength": 1
+            },
+            "text": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            }
+          }
+        },
+        "session": {
+          "type": "string",
+          "pattern": "^[\\x21-\\x7e]{1,256}$",
+          "description": "Coordinator-reported current session identity."
+        },
+        "batch": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "attempt"
+            ],
+            "properties": {
+              "attempt": {
+                "type": "string"
+              },
+              "receipt": {
+                "$ref": "#/$defs/native_receipt"
+              }
+            }
+          }
+        }
+      }
+    },
+    "capability": {
+      "description": "Coordinator-reported native tool contract of the current session (at most 16 KiB). The CLI records it as coordinator-reported and never claims to have verified it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "harness",
+        "fresh_context",
+        "tools"
+      ],
+      "properties": {
+        "harness": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,31}$"
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^[\\x21-\\x7e]{1,256}$"
+        },
+        "session": {
+          "type": "string",
+          "pattern": "^[\\x21-\\x7e]{1,256}$"
+        },
+        "fresh_context": {
+          "type": "boolean"
+        },
+        "fixed_roles": {
+          "type": "boolean",
+          "description": "Whether the fixed sf role agent types are registered in this session; omit when unknown. Only false selects the local-development general-purpose path."
+        },
+        "tools": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "start",
+            "wait"
+          ],
+          "properties": {
+            "start": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "name",
+                "variant",
+                "params"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_.-]{0,63}$"
+                },
+                "variant": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_.-]{0,63}$"
+                },
+                "params": {
+                  "type": "array",
+                  "maxItems": 32,
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z_][A-Za-z0-9_.-]{0,63}$"
+                  }
+                }
+              }
+            },
+            "wait": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "mode"
+              ],
+              "properties": {
+                "mode": {
+                  "enum": [
+                    "tool",
+                    "notification",
+                    "foreground"
+                  ]
+                },
+                "name": {
+                  "type": "string",
+                  "description": "Only with mode tool, where it is required."
+                }
+              }
+            },
+            "stop": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "name",
+                "loaded"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_.-]{0,63}$"
+                },
+                "deferred": {
+                  "type": "boolean",
+                  "description": "The session exposes the tool only after loading it."
+                },
+                "loaded": {
+                  "type": "boolean",
+                  "description": "False makes the matching action unsupported."
+                }
+              }
+            },
+            "reply": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "name",
+                "loaded"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_.-]{0,63}$"
+                },
+                "deferred": {
+                  "type": "boolean",
+                  "description": "The session exposes the tool only after loading it."
+                },
+                "loaded": {
+                  "type": "boolean",
+                  "description": "False makes the matching action unsupported."
+                }
+              }
+            },
+            "release": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "name",
+                "loaded"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_.-]{0,63}$"
+                },
+                "deferred": {
+                  "type": "boolean",
+                  "description": "The session exposes the tool only after loading it."
+                },
+                "loaded": {
+                  "type": "boolean",
+                  "description": "False makes the matching action unsupported."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "group": {
+      "description": "execution-prepare: a review team round's frozen assignments (all unfinished active ones when assignments is omitted), the open delta reassessment, one new writer assignment, or current build disputes.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "review",
+            "reassess",
+            "writer",
+            "dispute"
+          ]
+        },
+        "scope": {
+          "type": "string",
+          "description": "The active scope or plan-review; defaults to the active scope."
+        },
+        "round": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The open round; 0 or omitted means the open round."
+        },
+        "assignments": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string"
+          }
+        },
+        "operation": {
+          "enum": [
+            "implement",
+            "fix"
+          ],
+          "description": "Writer groups only."
+        },
+        "invocation": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 96,
+          "pattern": "^[^ /\\\\\\s]+$",
+          "description": "Invocation identity returned by preparation; reuse for subsequent groups of the same explicitly requested invocation."
+        },
+        "advice": {
+          "$ref": "#/$defs/advice_selection",
+          "description": "Writer groups only: explicit relevant advisory subset; required when saved structured advisories exist. Empty items assigns none."
+        }
+      }
+    },
+    "native_receipt": {
+      "description": "A native call's outcome as the coordinator observed it (at most 64 KiB). effective holds only values the tool reported.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "attempt",
+        "purpose",
+        "tool",
+        "status",
+        "evidence"
+      ],
+      "properties": {
+        "attempt": {
+          "type": "string"
+        },
+        "purpose": {
+          "enum": [
+            "start",
+            "stop",
+            "reply",
+            "release"
+          ]
+        },
+        "tool": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_.-]{0,63}$"
+        },
+        "handle": {
+          "type": "string",
+          "pattern": "^[\\x21-\\x7e]{1,256}$",
+          "description": "Required with status launched."
+        },
+        "status": {
+          "enum": [
+            "launched",
+            "completed",
+            "failed",
+            "stopped",
+            "refused",
+            "unknown"
+          ]
+        },
+        "effective": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "harness": {
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            },
+            "effort": {
+              "type": "string"
+            }
+          }
+        },
+        "evidence": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      }
+    },
+    "dispute_result": {
+      "description": "Second opinion written to the verifier's frozen result path and inspected on completion.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["assignment", "attempt", "verdict", "evidence"],
+      "properties": {
+        "assignment": {"type": "string"},
+        "attempt": {"type": "string"},
+        "verdict": {"enum": ["confirmed", "disproved", "inconclusive"]},
+        "evidence": {"type": "string", "pattern": "\\S"}
+      }
+    },
+    "writer_result": {
+      "description": "What a writer writes to its assignment's result_path, wrapped as {\"writer_result\":{...}}. Validated against the frozen writer assignment and attempt; it never clears a finding.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "assignment",
+        "attempt",
+        "status",
+        "changed",
+        "checks",
+        "remaining",
+        "questions",
+        "responses",
+        "advice"
+      ],
+      "properties": {
+        "assignment": {
+          "type": "string"
+        },
+        "attempt": {
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "completed",
+            "blocked",
+            "failed"
+          ]
+        },
+        "changed": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "path",
+              "summary"
+            ],
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "summary": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "command",
+              "result",
+              "tree",
+              "context",
+              "evidence"
+            ],
+            "properties": {
+              "command": {
+                "type": "string"
+              },
+              "result": {
+                "enum": [
+                  "passed",
+                  "failed",
+                  "skipped"
+                ]
+              },
+              "tree": {
+                "type": "string"
+              },
+              "context": {
+                "type": "string"
+              },
+              "evidence": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "remaining": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "questions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "responses": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "finding",
+              "kind",
+              "text"
+            ],
+            "properties": {
+              "finding": {
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "change",
+                  "dispute",
+                  "question"
+                ]
+              },
+              "text": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "advice": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "origin",
+              "id",
+              "disposition",
+              "reason"
+            ],
+            "properties": {
+              "origin": {
+                "description": "Where the assigned advisory was reported: a code-review scope, plan-review, or handoff. Only explicitly assigned origin/ID pairs are accepted.",
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "disposition": {
+                "enum": [
+                  "addressed",
+                  "deferred",
+                  "declined"
+                ]
+              },
+              "reason": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "advice_selection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reason",
+        "items"
+      ],
+      "properties": {
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/advice_ref"
+          }
+        }
+      }
+    },
+    "advice_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "origin",
+        "id"
+      ],
+      "properties": {
+        "origin": {
+          "type": "string",
+          "minLength": 1
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "excerpt": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Only for origin handoff: exact quoted evidence containing this advisory ID."
+        }
+      }
+    },
+    "selection": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "configured"
+          ],
+          "description": "The invocation's --reviewers auto or configured flag; omit without one."
+        },
+        "named": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Specialists named with --reviewers auto,id; needs mode auto."
+        },
+        "chosen": {
+          "type": "array",
+          "description": "The coordinator's auto choice; an empty array chooses no candidate. Omit where no choice is taken.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "reason"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "reason": {
+                "type": "string",
+                "pattern": "\\S",
+                "description": "One line."
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "title": "sf compatibility-1 command input",
+  "description": "Pass with --input - (stdin) or --input FILE inside the work's inputs directory (status field inputs). Command-specific required conditions and mechanical gates are documented in docs/cli.md and enforced by CLI. Unknown fields refuse."
+}
