@@ -33,3 +33,6 @@ mise.local.toml
 # !.claude/settings.local.json
 questions.md
 /docs/study-guide.md
+# sf workflow diagnostics: a local event log and its lock file, per machine.
+# sf.toml points [diagnostics] here and says to keep it out of git.
+/.sf-diagnostics/
