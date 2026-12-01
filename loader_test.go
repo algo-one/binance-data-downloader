@@ -3283,6 +3283,34 @@ func TestStreamSchedulesInChunkOrder(t *testing.T) {
 	})
 }
 
+// TestStreamDispatchWindowKeepsEarlierChunks exercises a full two-worker
+// window: a later failure must not cancel either earlier, unfinished source.
+func TestStreamDispatchWindowKeepsEarlierChunks(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newSchedHarness(2)
+		h.gates[schedKey("A", 0)] = make(chan struct{})
+		h.gates[schedKey("A", 1)] = make(chan struct{})
+		boom := errors.New("later failure")
+		h.fail[schedKey("A", 2)] = boom
+		resume := make(chan struct{})
+		close(resume)
+		done := h.pausedStream(t.Context(), "A", 3, resume)
+		synctest.Wait()
+		if h.launched("A", 3)[2] {
+			t.Error("chunk 2 started before chunk 0 was received")
+		}
+		close(h.gates[schedKey("A", 0)])
+		synctest.Wait()
+		close(h.gates[schedKey("A", 1)])
+		o := <-done
+		if o.n < 1 || !errors.Is(o.err, boom) {
+			t.Errorf("got %d candles and %v, want earlier candle and later failure", o.n, o.err)
+		}
+		h.assertIdle(t)
+	})
+}
+
 // TestStreamShutdownReleasesEverything covers each way a stream can end early
 // — a break, a cancellation while a chunk is being worked, a cancellation
 // while finished chunks wait to be handed over, and a worker that fails — and
@@ -3374,7 +3402,11 @@ func TestStreamShutdownReleasesEverything(t *testing.T) {
 				synctest.Wait()
 				close(resume)
 
-				return <-done
+				o := <-done
+				if o.n != 1 {
+					t.Errorf("yielded %d candles after cancellation, want 1", o.n)
+				}
+				return o
 			},
 			wantErr: context.Canceled,
 		},

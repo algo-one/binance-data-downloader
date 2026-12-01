@@ -809,10 +809,12 @@ func (l *Loader) streamWith(
 	// from a closed channel never blocks.
 	out := make([]chan fetched, len(chunks))
 	demand := make([]chan struct{}, len(chunks))
+	received := make([]chan struct{}, len(chunks))
 
 	for i := range chunks {
 		out[i] = make(chan fetched, 1)
 		demand[i] = make(chan struct{})
+		received[i] = make(chan struct{})
 	}
 
 	// The loop wants the first chunk before anything else can happen, so it
@@ -831,19 +833,23 @@ func (l *Loader) streamWith(
 		defer close(producerDone)
 
 		for i, c := range chunks {
+			// Keep the dispatch window in plan order. A later source cannot
+			// displace an earlier one until the consumer has taken the result
+			// at the beginning of the window. No work permit is held here.
+			if i >= cap(l.sem) {
+				select {
+				case <-received[i-cap(l.sem)]:
+				case <-gctx.Done():
+					return
+				}
+			}
+
 			speculative, err := l.claim(gctx, demand[i])
 			if err != nil {
 				return
 			}
 
-			var finished chan struct{}
-			if cap(l.sem) == 1 {
-				finished = make(chan struct{})
-			}
 			g.Go(func() error {
-				if finished != nil {
-					defer close(finished)
-				}
 				klines, err := fetch(gctx, req, c, now)
 
 				l.report(Progress{
@@ -869,16 +875,7 @@ func (l *Loader) streamWith(
 
 				return nil
 			})
-			// With one work permit, finish this source before starting the
-			// next worker so goroutine scheduling cannot reverse the plan.
-			// The result is buffered, so this does not wait for the consumer.
-			if cap(l.sem) == 1 {
-				select {
-				case <-finished:
-				case <-gctx.Done():
-					return
-				}
-			}
+
 		}
 	}()
 
@@ -954,7 +951,15 @@ consume:
 			l.spec.release()
 		}
 
+		// Acknowledge before calling user code so prefetch can proceed while
+		// the loop body runs, without holding an active-work permit.
+		close(received[i])
+
 		for _, k := range r.klines {
+			// A ready buffered result must not outlive the caller's cancellation.
+			if ctx.Err() != nil {
+				break consume
+			}
 			// The closed range spelt out directly: before Start or after End is
 			// outside it. Written this way rather than against endExclusive
 			// because this is the one place in the pipeline whose subject is the
