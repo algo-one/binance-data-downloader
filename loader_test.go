@@ -2996,6 +2996,7 @@ func (h *schedHarness) fetch(ctx context.Context, req Request, c plan.Chunk, _ t
 		return nil, err
 	}
 	defer release()
+	signalSourceAdmission(ctx)
 
 	h.mu.Lock()
 	h.active++
@@ -3283,8 +3284,57 @@ func TestStreamSchedulesInChunkOrder(t *testing.T) {
 	})
 }
 
+// TestStreamAdmissionFollowsPlan holds one permit and delays the first worker
+// before admission. The later worker must not race it for the remaining permit.
+func TestStreamAdmissionFollowsPlan(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newSchedHarness(2)
+		release, err := h.l.sem.hold(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		firstGate := make(chan struct{})
+		firstStarted := make(chan struct{})
+		secondStarted := make(chan struct{}, 1)
+		fetch := func(ctx context.Context, req Request, c plan.Chunk, now time.Time) ([]Kline, error) {
+			if c.Start.Equal(schedBase) {
+				close(firstStarted)
+				select {
+				case <-firstGate:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			} else {
+				secondStarted <- struct{}{}
+			}
+			return h.fetch(ctx, req, c, now)
+		}
+		req, cs := schedStream("A", 2)
+		done := make(chan streamOutcome, 1)
+		go func() {
+			got, err := collect(func(yield func(Kline, error) bool) { h.l.streamWith(t.Context(), req, cs, schedBase, fetch, yield) })
+			done <- streamOutcome{n: len(got), err: err}
+		}()
+		<-firstStarted
+		synctest.Wait()
+		select {
+		case <-secondStarted:
+			t.Error("second worker started before first admission")
+		default:
+		}
+		close(firstGate)
+		release()
+		if o := <-done; o.err != nil || o.n != 2 {
+			t.Errorf("stream: %d candles, error %v", o.n, o.err)
+		}
+		h.assertIdle(t)
+	})
+}
+
 // TestStreamDispatchWindowKeepsEarlierChunks exercises a full two-worker
-// window: a later failure must not cancel either earlier, unfinished source.
+// window: chunk 2 waits until the consumer has received the head. A later
+// failure may still cancel chunk 1, which remains unfinished at that point.
 func TestStreamDispatchWindowKeepsEarlierChunks(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {

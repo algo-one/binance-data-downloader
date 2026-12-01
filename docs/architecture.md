@@ -774,8 +774,10 @@ December 2026). Now:
   nobody took. A finished worker hands its result to a one-slot channel and
   exits, holding no permit.
 - *Demand* — the chunk a loop is waiting for — needs no slot. The producer walks
-  the chunks in order and, for each, starts it on whichever comes first: a free
-  slot, or the loop demanding it. Demand wins a tie, and because the producer is
+  the chunks in order. Before moving beyond a concurrency-sized window it waits
+  for the loop to receive the head result. Within that window it starts each
+  chunk on whichever comes first: a free slot, or the loop demanding it, and
+  waits for source admission before starting the next. Demand wins a tie, and because the producer is
   the only goroutine deciding, a chunk is scheduled once.
 
 So memory is bounded by one chunk per active iterator — the one its loop holds

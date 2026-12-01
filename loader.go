@@ -727,6 +727,20 @@ func (l *Loader) stream(
 // closure written in a test.
 type chunkFetcher func(ctx context.Context, req Request, c plan.Chunk, now time.Time) ([]Kline, error)
 
+// sourceAdmission belongs to one chunk, including its fallback sources. Closing
+// ready once tells the producer that this chunk reached actual source capacity.
+type sourceAdmission struct {
+	once  sync.Once
+	ready chan struct{}
+}
+type sourceAdmissionKey struct{}
+
+func signalSourceAdmission(ctx context.Context) {
+	if a, ok := ctx.Value(sourceAdmissionKey{}).(*sourceAdmission); ok {
+		a.once.Do(func() { close(a.ready) })
+	}
+}
+
 // fetched is one chunk's candles on their way from a worker to the loop.
 //
 // speculative records whether the chunk was fetched ahead of demand, in which
@@ -849,8 +863,10 @@ func (l *Loader) streamWith(
 				return
 			}
 
+			admission := &sourceAdmission{ready: make(chan struct{})}
+			workerCtx := context.WithValue(gctx, sourceAdmissionKey{}, admission)
 			g.Go(func() error {
-				klines, err := fetch(gctx, req, c, now)
+				klines, err := fetch(workerCtx, req, c, now)
 
 				l.report(Progress{
 					Request: req, Source: sourceFor(c.Kind),
@@ -876,6 +892,13 @@ func (l *Loader) streamWith(
 				return nil
 			})
 
+			// Do not let a later worker race this one to the work permit.
+			// Cancellation also covers a worker failing before admission.
+			select {
+			case <-admission.ready:
+			case <-gctx.Done():
+				return
+			}
 		}
 	}()
 
@@ -1174,6 +1197,7 @@ func (l *Loader) source(ctx context.Context, req Request, c plan.Chunk, now time
 			return nil, err
 		}
 		defer release()
+		signalSourceAdmission(ctx)
 
 		return l.rest.klines(ctx,
 			restRef{

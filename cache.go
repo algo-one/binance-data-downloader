@@ -138,7 +138,7 @@ type cache struct {
 
 	// flightMu serializes participant registration with the final pause decision.
 	flightMu sync.Mutex
-	flights  map[string]map[*flightParticipant]struct{}
+	flights  map[string]*cacheFlight
 
 	// limit takes one permit of the owning Loader's concurrency limit and
 	// returns the function that gives it back. Nil means no limit, which is
@@ -318,6 +318,11 @@ func (c *cache) klines(ctx context.Context, ref archiveRef, spec decodeSpec) ([]
 	return c.klinesWithCompletion(ctx, nil, false, ref, spec)
 }
 
+type cacheFlight struct {
+	participants map[*flightParticipant]struct{}
+	admitted     bool
+}
+
 type flightParticipant struct {
 	ctx    context.Context
 	loader *Loader
@@ -379,13 +384,17 @@ func (c *cache) klinesWithCompletion(ctx context.Context, loader *Loader, retry 
 		participant := &flightParticipant{ctx: ctx, loader: loader, retry: retry}
 		c.flightMu.Lock()
 		if c.flights == nil {
-			c.flights = make(map[string]map[*flightParticipant]struct{})
+			c.flights = make(map[string]*cacheFlight)
 		}
 		if c.flights[p.parquet] == nil {
-			c.flights[p.parquet] = make(map[*flightParticipant]struct{})
+			c.flights[p.parquet] = &cacheFlight{participants: make(map[*flightParticipant]struct{})}
 		}
-		participants := c.flights[p.parquet]
+		flight := c.flights[p.parquet]
+		participants := flight.participants
 		participants[participant] = struct{}{}
+		if flight.admitted {
+			signalSourceAdmission(ctx)
+		}
 		ch := c.sf.DoChan(p.parquet, func() (any, error) {
 			// The permit belongs to this load, not to any caller. See the
 			// note on cache.limit.
@@ -400,6 +409,15 @@ func (c *cache) klinesWithCompletion(ctx context.Context, loader *Loader, retry 
 				}
 				defer release()
 			}
+
+			// Registration and admission share the mutex: late joiners see the
+			// admitted flight, and current joiners wake without taking a permit.
+			c.flightMu.Lock()
+			flight.admitted = true
+			for participant := range participants {
+				signalSourceAdmission(participant.ctx)
+			}
+			c.flightMu.Unlock()
 
 			// The result crosses back as `any`, which is Go's empty interface:
 			// a value of any type at all. It is what a library written before
