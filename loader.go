@@ -836,7 +836,14 @@ func (l *Loader) streamWith(
 				return
 			}
 
+			var finished chan struct{}
+			if cap(l.sem) == 1 {
+				finished = make(chan struct{})
+			}
 			g.Go(func() error {
+				if finished != nil {
+					defer close(finished)
+				}
 				klines, err := fetch(gctx, req, c, now)
 
 				l.report(Progress{
@@ -862,6 +869,16 @@ func (l *Loader) streamWith(
 
 				return nil
 			})
+			// With one work permit, finish this source before starting the
+			// next worker so goroutine scheduling cannot reverse the plan.
+			// The result is buffered, so this does not wait for the consumer.
+			if cap(l.sem) == 1 {
+				select {
+				case <-finished:
+				case <-gctx.Done():
+					return
+				}
+			}
 		}
 	}()
 
@@ -912,15 +929,22 @@ consume:
 
 		var r fetched
 
+		// Prefer an earlier completed result to a later worker's error. Both
+		// channels can be ready together; a single select chooses randomly.
 		select {
 		case r = <-out[i]:
-		case <-gctx.Done():
-			// A worker failed, or the caller's context ended. Either way the
-			// error is on the group or the context, and the wait below is
-			// where it is read — so this stops consuming rather than
-			// reporting anything itself. A result that arrived anyway is
-			// drained by the deferred shutdown.
-			break consume
+		default:
+			select {
+			case r = <-out[i]:
+			case <-gctx.Done():
+				// Check once more: the result may have arrived between the
+				// first check and cancellation by a later worker.
+				select {
+				case r = <-out[i]:
+				default:
+					break consume
+				}
+			}
 		}
 
 		// Taken, so it stops counting against the allowance: from here it is
@@ -1128,9 +1152,7 @@ func (l *Loader) ladder(ctx context.Context, req Request, c plan.Chunk, now time
 // wait is bounded.
 func (l *Loader) source(ctx context.Context, req Request, c plan.Chunk, now time.Time, retry bool) ([]Kline, error) {
 	if agg, isArchive := aggregationFor(c.Kind); isArchive {
-		return l.cache.klinesWithCompletion(ctx, func(err error) error {
-			return l.completeSource(ctx, err, retry)
-		},
+		return l.cache.klinesWithCompletion(ctx, l, retry,
 			archiveRef{
 				Market:   req.Market,
 				Symbol:   req.Symbol,
@@ -1161,15 +1183,23 @@ func (l *Loader) source(ctx context.Context, req Request, c plan.Chunk, now time
 	return nil, fmt.Errorf("chunk %s: unknown kind: %w", c, ErrInvalidRequest)
 }
 
-// pause decides whether err is worth slowing the whole pipeline for, and does
-// it. It reports whether the chunk should be tried again.
-// completeSource publishes an eligible leader's pause before its permit is
-// released. An exhausted leader leaves the decision to each live joiner.
-func (l *Loader) completeSource(ctx context.Context, err error, retry bool) error {
-	if retry && l.pause(ctx, err) {
-		return &publishedPauseError{err}
+// completeSource publishes an eligible participant's bucket pause before the
+// shared load releases its permit. It does not log while registration is locked;
+// the participant reports the pause after receiving the result.
+func (l *Loader) completeSource(err error, retry bool) error {
+	if !retry || !errors.Is(err, ErrRateLimited) || errors.Is(err, ErrIPBanned) {
+		return err
 	}
-	return err
+	var rl *vision.RateLimitError
+	var after time.Duration
+	if errors.As(err, &rl) {
+		if rl.Cooldown {
+			return err // REST cooldown is handled by the REST admission gate.
+		}
+		after = rl.RetryAfter
+	}
+	l.gate.pause(min(max(after, l.minPause), l.maxPause))
+	return &publishedPauseError{err}
 }
 
 // publishedPauseError preserves the original error while preventing its leader from
@@ -1178,9 +1208,12 @@ type publishedPauseError struct{ error }
 
 func (e *publishedPauseError) Unwrap() error { return e.error }
 
+// pause decides whether err is worth slowing the whole pipeline for, and does
+// it. It reports whether the chunk should be tried again.
 func (l *Loader) pause(ctx context.Context, err error) bool {
 	var published *publishedPauseError
 	if errors.As(err, &published) {
+		l.logger.WarnContext(ctx, "rate limited, pausing the pipeline", "err", err)
 		return true
 	}
 	if !errors.Is(err, ErrRateLimited) || errors.Is(err, ErrIPBanned) {

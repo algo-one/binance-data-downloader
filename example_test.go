@@ -348,7 +348,8 @@ func ExampleLoader_Stream() {
 	// Go's range-over-function, and the pair yielded is (value, error) rather
 	// than (index, value). Five years of 1m candles is about 820 MB as a
 	// slice; streamed, the memory in flight is bounded by the concurrency
-	// limit instead, at roughly 110 MB.
+	// allowance instead: eight speculative chunks shared by the Loader, plus
+	// this iterator's current or demanded chunk, roughly 126 MB before overhead.
 	var high udecimal.Decimal
 
 	for k, err := range loader.Stream(ctx, req) {

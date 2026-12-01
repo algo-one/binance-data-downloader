@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sync/singleflight"
@@ -134,6 +135,10 @@ type cache struct {
 	// The zero value is ready to use, which is why there is no constructor call
 	// for it in [newCache].
 	sf singleflight.Group
+
+	// flightMu serializes participant registration with the final pause decision.
+	flightMu sync.Mutex
+	flights  map[string]map[*flightParticipant]struct{}
 
 	// limit takes one permit of the owning Loader's concurrency limit and
 	// returns the function that gives it back. Nil means no limit, which is
@@ -310,12 +315,18 @@ func (c *cache) paths(ref archiveRef) (cachePaths, error) {
 // depends on the good behaviour of other callers is a hang waiting for the
 // right workload.
 func (c *cache) klines(ctx context.Context, ref archiveRef, spec decodeSpec) ([]Kline, error) {
-	return c.klinesWithCompletion(ctx, nil, ref, spec)
+	return c.klinesWithCompletion(ctx, nil, false, ref, spec)
 }
 
-// klinesWithCompletion lets the leader publish a throttle before releasing its
-// permit. Joiners receive the same wrapped error and retain their own budgets.
-func (c *cache) klinesWithCompletion(ctx context.Context, complete func(error) error, ref archiveRef, spec decodeSpec) ([]Kline, error) {
+type flightParticipant struct {
+	ctx    context.Context
+	loader *Loader
+	retry  bool
+}
+
+// klinesWithCompletion lets any eligible live participant publish a throttle
+// before the shared load releases its permit.
+func (c *cache) klinesWithCompletion(ctx context.Context, loader *Loader, retry bool, ref archiveRef, spec decodeSpec) ([]Kline, error) {
 	p, err := c.paths(ref)
 	if err != nil {
 		return nil, err
@@ -365,12 +376,26 @@ func (c *cache) klinesWithCompletion(ctx context.Context, complete func(error) e
 		// A caller whose own context is cancelled has to be able to walk away
 		// from a download that is still running for somebody else, and only a
 		// channel can be selected against ctx.Done().
+		participant := &flightParticipant{ctx: ctx, loader: loader, retry: retry}
+		c.flightMu.Lock()
+		if c.flights == nil {
+			c.flights = make(map[string]map[*flightParticipant]struct{})
+		}
+		if c.flights[p.parquet] == nil {
+			c.flights[p.parquet] = make(map[*flightParticipant]struct{})
+		}
+		participants := c.flights[p.parquet]
+		participants[participant] = struct{}{}
 		ch := c.sf.DoChan(p.parquet, func() (any, error) {
 			// The permit belongs to this load, not to any caller. See the
 			// note on cache.limit.
 			if c.limit != nil {
 				release, err := c.limit(ctx)
 				if err != nil {
+					c.flightMu.Lock()
+					c.sf.Forget(p.parquet)
+					delete(c.flights, p.parquet)
+					c.flightMu.Unlock()
 					return nil, err
 				}
 				defer release()
@@ -380,11 +405,26 @@ func (c *cache) klinesWithCompletion(ctx context.Context, complete func(error) e
 			// a value of any type at all. It is what a library written before
 			// generics has to use, and the type assertion below is the price.
 			klines, err := c.load(ctx, ref, spec, p)
-			if err != nil && complete != nil {
-				err = complete(err)
+			// Retire this flight under the same lock as registration. A late
+			// caller starts a new flight instead of missing the pause decision.
+			c.flightMu.Lock()
+			if err != nil {
+				for participant := range participants {
+					if participant.ctx.Err() == nil && participant.loader != nil {
+						err = participant.loader.completeSource(err, participant.retry)
+						var published *publishedPauseError
+						if errors.As(err, &published) {
+							break
+						}
+					}
+				}
 			}
+			c.sf.Forget(p.parquet)
+			delete(c.flights, p.parquet)
+			c.flightMu.Unlock()
 			return klines, err
 		})
+		c.flightMu.Unlock()
 
 		// DoChan has returned, so this caller is registered — as the leader
 		// whose call is now running, or as a waiter on one already running.
@@ -394,12 +434,18 @@ func (c *cache) klinesWithCompletion(ctx context.Context, complete func(error) e
 
 		select {
 		case <-ctx.Done():
+			c.flightMu.Lock()
+			delete(participants, participant)
+			c.flightMu.Unlock()
 			// Walking away does not cancel the work. Whoever else is waiting
 			// still wants it, and if nobody is, it finishes and populates the
 			// cache for the next run.
 			return nil, ctx.Err()
 
 		case res := <-ch:
+			c.flightMu.Lock()
+			delete(participants, participant)
+			c.flightMu.Unlock()
 			if res.Err != nil {
 				if isForeignCancellation(ctx, res.Err) {
 					if attempt < cacheRetriesOnForeignCancel {

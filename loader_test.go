@@ -3613,7 +3613,7 @@ func TestSourceCompletionRespectsRetryBudget(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				l := &Loader{minPause: time.Second, maxPause: time.Second, logger: slog.New(slog.DiscardHandler)}
 				original := translateVisionError(&vision.RateLimitError{Key: "archive", RetryAfter: time.Second})
-				got := l.completeSource(t.Context(), original, tc.retry)
+				got := l.completeSource(original, tc.retry)
 				if !errors.Is(got, ErrRateLimited) {
 					t.Fatalf("lost rate limit: %v", got)
 				}
@@ -3629,6 +3629,122 @@ func TestSourceCompletionRespectsRetryBudget(t *testing.T) {
 				} else if !l.pause(t.Context(), got) || time.Until(l.gate.until) <= 0 {
 					t.Fatal("eligible joiner could not publish pause")
 				}
+			})
+		})
+	}
+}
+
+// An exhausted leader must not prevent a live joiner from publishing the
+// shared pause before a different archive gets the only work permit.
+func TestSharedArchiveThrottlePausesQueuedSource(t *testing.T) {
+	for _, tc := range []struct{ name string }{{"eligible joiner"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			var calls atomic.Int64
+			f := &fakeBinance{archiveHandler: func(w http.ResponseWriter, _ *http.Request) {
+				if calls.Add(1) == 4 {
+					close(entered)
+					<-release
+				}
+				w.WriteHeader(http.StatusTooManyRequests)
+			}}
+			l := f.loader(t, utc(2026, 8, 20), WithConcurrency(1), withPauseBounds(2*time.Second, 2*time.Second))
+			t.Cleanup(unblock) // The HTTP handler must never outlive a failed test.
+			registered := make(chan string, 3)
+			l.cache.testHookRegistered = func(key string) { registered <- key }
+			req := Request{Symbol: "BTCUSDT", Interval: Interval1h, Market: MarketSpot}
+			first := plan.Chunk{Kind: plan.KindDailyArchive, Start: utc(2024, 1, 15), End: utc(2024, 1, 16)}
+			second := plan.Chunk{Kind: plan.KindDailyArchive, Start: utc(2024, 1, 16), End: utc(2024, 1, 17)}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			results := make(chan error, 3)
+			wait := func(ch <-chan struct{}) {
+				t.Helper()
+				select {
+				case <-ch:
+				case <-ctx.Done():
+					t.Fatal("timed out waiting for source coordination")
+				}
+			}
+			waitRegistered := func() {
+				t.Helper()
+				select {
+				case <-registered:
+				case <-ctx.Done():
+					t.Fatal("timed out waiting for archive registration")
+				}
+			}
+			result := func() error {
+				t.Helper()
+				select {
+				case err := <-results:
+					return err
+				case <-ctx.Done():
+					t.Fatal("timed out waiting for source result")
+					return nil
+				}
+			}
+			go func() { _, err := l.source(ctx, req, first, schedBase, false); results <- err }()
+			waitRegistered()
+			wait(entered)
+			go func() { _, err := l.source(ctx, req, first, schedBase, true); results <- err }()
+			waitRegistered()
+			queuedCtx, cancelQueued := context.WithCancel(ctx)
+			go func() { _, err := l.source(queuedCtx, req, second, schedBase, false); results <- err }()
+			waitRegistered()
+			unblock()
+			for range 2 {
+				if err := result(); !errors.Is(err, ErrRateLimited) {
+					t.Fatalf("shared load: %v", err)
+				}
+			}
+			l.gate.mu.Lock()
+			paused := time.Until(l.gate.until) > 0
+			l.gate.mu.Unlock()
+			if !paused {
+				t.Fatal("eligible joiner did not publish the pause")
+			}
+			cancelQueued()
+			if err := result(); !errors.Is(err, context.Canceled) {
+				t.Fatalf("queued source: %v", err)
+			}
+			if got := calls.Load(); got != 4 {
+				t.Fatalf("archive calls during pause = %d, want 4", got)
+			}
+		})
+	}
+}
+
+func TestStreamSinglePermitFinishesEarlierSourceFirst(t *testing.T) {
+	for _, tc := range []struct{ name string }{{"later source fails"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newSchedHarness(1)
+				h.gates[schedKey("A", 0)] = make(chan struct{})
+				h.fail[schedKey("A", 1)] = errors.New("later failure")
+				req, cs := schedStream("A", 2)
+				var got []Kline
+				done := make(chan error, 1)
+				go func() {
+					var err error
+					got, err = collect(func(yield func(Kline, error) bool) { h.l.streamWith(t.Context(), req, cs, schedBase, h.fetch, yield) })
+					done <- err
+				}()
+				synctest.Wait()
+				if h.launched("A", 2)[1] {
+					t.Fatal("later source started before earlier source finished")
+				}
+				close(h.gates[schedKey("A", 0)])
+				if err := <-done; err == nil {
+					t.Fatal("expected later failure")
+				}
+				if len(got) != 1 {
+					t.Fatalf("got %d earlier candles, want 1", len(got))
+				}
+				h.assertIdle(t)
 			})
 		})
 	}
