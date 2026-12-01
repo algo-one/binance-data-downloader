@@ -31,7 +31,9 @@ import (
 // # The rules, in one table
 //
 //	response                         cooldown published            this request
-//	429 or 403, hint ≤ 30 s          max(hint, MinPause)          retried by the loop
+//	429, hint ≤ 30 s                 max(hint, MinPause)          retried by the loop
+//	403, hint ≤ 30 s                 max(hint, MinPause)          handed back at once; the
+//	                                                              Loader retries the chunk
 //	429 or 403, hint 30–60 s         the full hint, as a wait       handed back, no retry
 //	429 or 403, hint > 60 s          the full hint, refusing        handed back, no retry
 //	429 or 403, no usable hint       MinPause                       as the status says

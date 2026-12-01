@@ -543,7 +543,8 @@ request can still be told in time — and **consulted before every send**, by
 
 | Response | Cooldown published | That request |
 | --- | --- | --- |
-| 429 or 403, hint ≤ 30 s | `max(hint, 1 s)` | retried by the HTTP loop |
+| 429, hint ≤ 30 s | `max(hint, 1 s)` | retried by the HTTP loop |
+| 403, hint ≤ 30 s | `max(hint, 1 s)` | handed back at once (403 is not retried by the HTTP loop); the Loader retries the chunk after the cooldown, at most `maxPipelinePauses` times |
 | 429 or 403, hint 30–60 s | the full hint; later requests wait | handed back; the chunk may be retried |
 | 429 or 403, hint > 60 s | the full hint; later requests are refused | handed back; the chunk fails at once |
 | 429 or 403, no usable hint | 1 s | as its status says |
