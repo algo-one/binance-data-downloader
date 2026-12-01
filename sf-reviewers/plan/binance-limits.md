@@ -12,10 +12,12 @@ which leads to HTTP 418 and an IP ban.
   is reported to the caller as a malformed request.
 - A wait longer than a local cap ends the retry loop and goes to the pause gate;
   it is never shortened and retried.
-- The plan keeps the rules in `docs/architecture.md` under "The REST tail" and
-  "Rate limiting, and why only here": one process-wide limiter, the rate is
-  settable only downwards, and the data.binance.vision archive host is not
-  rate-limited the same way as the REST API.
+- The plan keeps the REST and archive hosts' pacing policies distinct.
+  Loaders without `WithRateLimit` share the default process-wide REST
+  limiter. As documented in `options.go` and the "Loader options" discussion
+  in `docs/architecture.md`, `WithRateLimit` selects a per-Loader limiter
+  with a positive rate up to the published quota ceiling. Check that plans
+  preserve this public contract unless the owner requests a change.
 - Every status mapping the plan adds is backed by Binance's documented
   behaviour, and is tested against an `httptest.Server` fixture. No test may
   contact Binance.
