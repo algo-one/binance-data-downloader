@@ -186,6 +186,10 @@ func (e *APIError) cause() error { return statusCause(e.StatusCode) }
 // asked this question — and the two callers here are the typed error and the
 // untyped fallback, which have to answer it identically or an endpoint's choice
 // of formatting starts deciding what a caller is told.
+//
+// The three throttle statuses — 403, 418 and 429 — never reach here. They are
+// not refusals of the request but of the address, and [API.statusError] turns
+// them into a [*RateLimitError] first.
 func statusCause(code int) error {
 	if code >= http.StatusInternalServerError {
 		return ErrServerError
@@ -328,25 +332,32 @@ type KlinesPage struct {
 // paced, for the reason limiter.go opens with: this endpoint has a quota and
 // the bucket does not.
 //
-// The limiter is not a field here. It is captured by the Reserve closure on the
-// policy, which is the only thing that reads it — a second reference on the
-// struct would be state that looks consultable and never is.
+// The limiter is not a field here. It is held by the throttle, which is the
+// only thing that spends from it — a second reference on the struct would be
+// state that looks consultable and never is.
 type API struct {
 	baseURL string
 	client  *http.Client
 	policy  Policy
+
+	// throttle is this API's REST cooldown and the admission check in front
+	// of the limiter. One per API, and so one per Loader: the cooldown is
+	// what one Loader's requests learned from the server, and it is shared by
+	// every request that Loader sends. See throttle.go.
+	throttle *throttle
 }
 
-// NewAPI returns an API reading from baseURL using client, retrying per p and
-// pacing itself with lim.
+// NewAPI returns an API reading from baseURL using client, retrying per p,
+// pacing itself with lim and holding back for server-requested cooldowns per c.
 //
 // An empty baseURL means [DefaultAPIBaseURL], a nil client means the
 // process-wide client from [NewHTTPClient], the zero Policy means
-// [DefaultPolicy], and a nil limiter means the process-wide limiter — which is
-// the one default that is load-bearing rather than convenient. The quota is per
-// IP address, so two APIs each pacing themselves correctly still exceed it
-// together; sharing one limiter is what makes the accounting add up.
-func NewAPI(baseURL string, client *http.Client, p Policy, lim *rate.Limiter) *API {
+// [DefaultPolicy], the zero Cooldown means the production cooldown, and a nil
+// limiter means the process-wide limiter — which is the one default that is
+// load-bearing rather than convenient. The quota is per IP address, so two APIs
+// each pacing themselves correctly still exceed it together; sharing one
+// limiter is what makes the accounting add up.
+func NewAPI(baseURL string, client *http.Client, p Policy, lim *rate.Limiter, c Cooldown) *API {
 	if baseURL == "" {
 		baseURL = DefaultAPIBaseURL
 	}
@@ -360,23 +371,28 @@ func NewAPI(baseURL string, client *http.Client, p Policy, lim *rate.Limiter) *A
 	}
 
 	policy := p.withDefaults()
+	th := newThrottle(lim, c)
 
-	// The limiter is installed on the policy rather than consulted here,
+	// Both hooks are installed on the policy rather than consulted here,
 	// because [doWithRetry] is the layer that knows how many requests one call
-	// becomes. Set unconditionally: pacing this endpoint is the API's own
-	// business, and a caller who supplied a Policy with its own Reserve would
-	// be quietly opting out of the quota that earns IP bans.
-	policy.Reserve = func(ctx context.Context) error {
-		// WaitN blocks until KlinesWeight units of budget are available, or
-		// ctx ends. It takes its tokens before waiting rather than after, so
-		// ten goroutines arriving together leave in an orderly queue instead
-		// of all observing the same empty bucket and firing at the same
-		// instant — and it puts them back if the wait is cancelled.
-		return lim.WaitN(ctx, KlinesWeight)
-	}
+	// becomes and sees each response as it arrives. Set unconditionally:
+	// pacing this endpoint is the API's own business, and a caller who
+	// supplied a Policy with its own hooks would be quietly opting out of the
+	// quota that earns IP bans.
+	//
+	// Reserve admits one request: it refuses during a refusing cooldown,
+	// waits out a short one, and only then spends KlinesWeight from the
+	// limiter — never earlier, so nothing has to be handed back when a
+	// cooldown arrives mid-wait. Observe publishes the cooldown a throttle
+	// response calls for, before anything reads its body.
+	policy.Reserve = th.admit
+	policy.Observe = th.observe
 
-	return &API{baseURL: baseURL, client: client, policy: policy}
+	return &API{baseURL: baseURL, client: client, policy: policy, throttle: th}
 }
+
+// Cooldown reports the REST cooldown as it stands, for diagnostics and tests.
+func (a *API) Cooldown() CooldownState { return a.throttle.state() }
 
 // Klines fetches one page.
 //
@@ -384,6 +400,9 @@ func NewAPI(baseURL string, client *http.Client, p Policy, lim *rate.Limiter) *A
 // [NewAPI] and spent inside [doWithRetry], once per HTTP request rather than
 // once per call — the difference being that a call which retries makes several,
 // and does so exactly when the quota is under pressure. See Policy.Reserve.
+//
+// A request refused by the cooldown comes back as a [*RateLimitError] with
+// Refused set, wrapped like any other failure of the call; it was never sent.
 //
 // The validation below runs first, so a query that could never be sent costs no
 // budget: the cheapest request is the one refused before it exists.
@@ -422,27 +441,61 @@ func (a *API) Klines(ctx context.Context, q KlineQuery) (KlinesPage, error) {
 }
 
 // statusError turns a non-200 into an error carrying the right sentinel, and
-// consumes the body on every path — the same contract as the downloader's, and
+// takes ownership of the body on every path.
+//
+// Most statuses consume the body, the same contract as the downloader's and
 // for the same reason: the error path is the one that runs during an outage,
-// and a body left unread there costs the connection.
+// and a body left unread there costs the connection. The throttle statuses are
+// the exception, below.
 func (a *API) statusError(q KlineQuery, resp *http.Response) error {
 	label := fmt.Sprintf("klines %s %s", q.Symbol, q.Interval)
 
 	switch resp.StatusCode {
-	case http.StatusTooManyRequests, http.StatusTeapot:
-		hint, _ := retryAfter(resp.Header.Get("Retry-After"), a.policy.Now())
+	case http.StatusTooManyRequests, http.StatusForbidden, http.StatusTeapot:
+		// Everything this error needs is in the status line and the headers,
+		// and the cooldown it implies was published by Policy.Observe the
+		// moment they arrived. The body is closed without being read or
+		// drained. Reading it would buy a diagnostic Binance's documentation
+		// already supplies, at the price of the error's promptness: a WAF
+		// answers with whatever HTML it likes, and a response that sends its
+		// headers and then stalls would hold a caller with no client timeout
+		// for as long as it pleased. Giving up the connection is the cheaper
+		// mistake when the server has just said to stop sending.
+		_ = resp.Body.Close()
 
-		drainAndClose(resp)
+		h := parseRetryAfter(resp.Header.Get("Retry-After"), a.throttle.cfg.Now())
+
+		rl := &RateLimitError{
+			Key:       label,
+			Status:    resp.StatusCode,
+			Banned:    resp.StatusCode == http.StatusTeapot,
+			Cooldown:  true,
+			FailFast:  a.throttle.failFast(resp.StatusCode, h),
+			Unbounded: h.kind == hintUnbounded,
+			Hint:      h.raw,
+		}
+
+		switch h.kind {
+		case hintValid:
+			rl.RetryAfter = h.delay
+		case hintUnbounded:
+			rl.RetryAfter = maxDuration
+		case hintAbsent, hintInvalid:
+		}
 
 		// 418 is the escalation of 429 and is reported as its own condition.
 		// A caller that only wants to know whether to slow down finds
 		// ErrRateLimited either way; one that can tell the difference should,
 		// because no backoff rides out a ban measured in hours.
-		if resp.StatusCode == http.StatusTeapot {
-			return &RateLimitError{Key: label, RetryAfter: hint, Banned: true}
-		}
-
-		return &RateLimitError{Key: label, RetryAfter: hint}
+		//
+		// 403 is reported as a throttle, not as a refused request. Binance
+		// documents it as its web application firewall turning the address
+		// away — for breaking a limit, or as a security block — and either way
+		// the request itself was fine and the remedy is to stop sending for a
+		// while. Reporting it as the caller's malformed request, as this
+		// once did, sent the caller to look for a bug in their Request while
+		// the pipeline kept knocking.
+		return rl
 
 	case http.StatusNotFound:
 		drainAndClose(resp)

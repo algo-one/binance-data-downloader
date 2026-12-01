@@ -516,3 +516,83 @@ func TestNewDownloaderDefaults(t *testing.T) {
 		t.Error("the zero Policy must arrive with its functions filled in")
 	}
 }
+
+// TestDownloadKeepsTheBucketsRetryTiming is the other half of the REST fix for
+// finding 1: the bucket is not the REST endpoint, publishes no quota, and keeps
+// exactly the behaviour it had. An over-cap 429 is still clamped to the cap
+// and retried, still reported as an ordinary rate limit at the end, and
+// carries none of the REST cooldown's markers — so the loader pauses on it the
+// way it always did, and it can never open the REST cooldown.
+func TestDownloadKeepsTheBucketsRetryTiming(t *testing.T) {
+	t.Parallel()
+
+	var calls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Retry-After", "90")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	t.Cleanup(srv.Close)
+
+	p, delays := recordingPolicy()
+	d := NewDownloader(srv.URL, srv.Client(), p)
+
+	_, err := d.Download(t.Context(), "some/key.zip", &bytes.Buffer{})
+
+	var rl *RateLimitError
+	if !errors.As(err, &rl) {
+		t.Fatalf("err = %v, want a *RateLimitError", err)
+	}
+
+	if rl.Cooldown || rl.FailFast || rl.Refused || rl.Status != 0 {
+		t.Errorf("a bucket throttle carries REST cooldown markers: %+v", rl)
+	}
+
+	if rl.RetryAfter != 90*time.Second {
+		t.Errorf("RetryAfter = %v, want the server's 90s verbatim", rl.RetryAfter)
+	}
+
+	if got, want := calls.Load(), int32(p.MaxAttempts); got != want {
+		t.Errorf("server saw %d requests, want %d: the bucket still retries", got, want)
+	}
+
+	want := maxRetryAfter + p.BaseDelay
+	if len(*delays) != p.MaxAttempts-1 {
+		t.Fatalf("waited %v, want %d waits of %v", *delays, p.MaxAttempts-1, want)
+	}
+
+	for i, got := range *delays {
+		if got != want {
+			t.Errorf("wait %d = %v, want the cap plus jitter (%v)", i+1, got, want)
+		}
+	}
+}
+
+// TestDownload403IsUnchanged: on the bucket a 403 is a bucket-policy refusal,
+// not Binance's REST firewall, and it is reported exactly as before — once,
+// unretried, quoting the body, and not as a rate limit.
+func TestDownload403IsUnchanged(t *testing.T) {
+	t.Parallel()
+
+	var calls atomic.Int32
+
+	d := newTestDownloader(t, func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("<Error><Code>AccessDenied</Code></Error>"))
+	})
+
+	_, err := d.Download(t.Context(), "some/key.zip", &bytes.Buffer{})
+	if err == nil || errors.Is(err, ErrRateLimited) {
+		t.Fatalf("err = %v, want an untyped refusal", err)
+	}
+
+	if !strings.Contains(err.Error(), "AccessDenied") {
+		t.Errorf("err = %v, want the body quoted", err)
+	}
+
+	if got := calls.Load(); got != 1 {
+		t.Errorf("server saw %d requests, want 1", got)
+	}
+}

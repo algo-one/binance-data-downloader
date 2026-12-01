@@ -212,7 +212,7 @@ downloader:
 | Jitter | Full: a uniform draw from `[0, ceiling)`, so forty workers that all receive a 503 do not retry in lockstep |
 | Retried | Transport errors, 408, 425, 429, 500, 502, 503, 504 |
 | Never retried | **404** above all — the most common non-200 here, and a fact rather than a hiccup — plus every other 4xx |
-| `Retry-After` | Honoured in both RFC 9110 forms (delta-seconds and HTTP-date), as a **floor** — clamped to `[BaseDelay, 30 s]`, then jittered on top |
+| `Retry-After` | Honoured in both RFC 9110 forms (delta-seconds and HTTP-date), as a **floor** — raised to `BaseDelay`, then jittered on top. Past 30 s the bucket clamps it to 30 s and retries; the REST endpoint hands the response straight back instead (below). A delta too large for a `time.Duration` is detected before conversion rather than wrapping negative |
 | Cancellation | The backoff is a `select` on `ctx.Done()`, so an interrupted run stops mid-wait rather than sitting out the delay |
 | Request bodies | Rewound via `GetBody` on every retry. `http.Request.Clone` copies the `Body` field rather than the reader, so a retried request would otherwise send nothing |
 
@@ -241,6 +241,17 @@ verbatim, unclamped: the 30 s cap bounds what this package will wait *inside*
 one request, while how long a whole pipeline should pause is Stage 7's policy to
 set. `errors.Is(err, ErrRateLimited)` still works through the type's `Unwrap`,
 so a caller that only wants the condition never learns the struct exists.
+
+**The REST endpoint does not clamp; it hands back and cools down.** Clamping was
+review finding 1 of 2026-12-01: a 429 asking for 50 s was retried after 30 s, three
+times, each inside the window Binance had said was closed — and Binance's
+documented answer to that is a ban. So the REST policy carries one more hook,
+`Policy.Observe`, which sees every response the moment it arrives, before its body
+is touched. It publishes a cooldown shared by every REST request on the Loader,
+and hands back — on that first response, with no further attempt — any response
+whose hint is past 30 s. The bucket's policy has no such hook, so listings and
+archive downloads keep the table above exactly. The cooldown is described in
+"Rate limiting, and why only here".
 
 **Archives are hashed as they stream.** `Download` writes through an
 `io.MultiWriter` into both the destination and a `sha256.Hash`, so a 93 MB
@@ -512,13 +523,68 @@ test driving an `httptest.Server` cannot use a bubble. Those tests assert on
 request counts instead, and `retry.go` keeps `Policy.Now` and `Policy.After` for
 exactly that reason.
 
-The reservation is spent **per request, not per call**. `Policy.Reserve` is
+The weight is spent **per request, not per call**. `Policy.Reserve` is
 consulted inside the retry loop, because that is the only layer that knows how
 many requests one call becomes: a retryable status turns one call into as many
 as `MaxAttempts`, and it does so exactly when the quota is under pressure, since
 429 and every retryable 5xx are the statuses that cause the extra attempts. Spent
 per call, the limiter that exists to pre-empt an IP ban is what permits the burst
 that earns one.
+
+### The REST cooldown
+
+The limiter is the preventative half; `internal/vision/throttle.go` is the
+reactive one, and it exists because of review findings 1 and 4 of 2026-12-01.
+One cooldown per Loader is shared by all of that Loader's REST requests. It is
+**published at response receipt**, by `Policy.Observe`, before any body is read
+and before the retry loop decides anything — the only moment every concurrent
+request can still be told in time — and **consulted before every send**, by
+`Policy.Reserve`.
+
+| Response | Cooldown published | That request |
+| --- | --- | --- |
+| 429 or 403, hint ≤ 30 s | `max(hint, 1 s)` | retried by the HTTP loop |
+| 429 or 403, hint 30–60 s | the full hint; later requests wait | handed back; the chunk may be retried |
+| 429 or 403, hint > 60 s | the full hint; later requests are refused | handed back; the chunk fails at once |
+| 429 or 403, no usable hint | 1 s | as its status says |
+| 418 with a hint | the full hint; later requests are refused as banned | reported at once |
+| 418 without one | nothing — no ban length is invented | reported at once |
+| another retryable status, hint > 30 s | the full hint, waiting or refusing as above | handed back with its own classification |
+| any hint too large for a `time.Duration` | refusing, with no expiry | handed back |
+
+A **403** is a throttle. Binance documents it as its web application firewall
+refusing the address — for a limit, or as a security block — so the request was
+not at fault and the answer is to stop sending. It used to arrive as
+`ErrInvalidRequest`, sending the caller to look for a bug in their `Request`
+while the pipeline kept knocking. On the bucket a 403 is a bucket-policy refusal
+and is unchanged.
+
+For 403, 418 and 429 the typed error is built from the status line and headers
+alone, and the body is **closed unread**. A WAF answers with whatever HTML it
+likes, and a response that sends its headers and then stalls would otherwise
+hold a caller with no client timeout for as long as it pleased.
+
+A deadline **never moves earlier**: a shorter hint arriving later — a response
+already in flight, or a second worker hearing a smaller number — is ignored, and
+never turns a refusing interval into a waiting one. A request refused by the
+cooldown is never sent, spends no weight, and carries the classification of the
+response that caused it: rate limited, banned, or — for a 503 asking for ten
+minutes — still a server failure.
+
+**Admission no longer reserves.** `rate.Limiter.WaitN` took its tokens first and
+then slept, which is a promise to send at a future instant made before anyone
+knows whether a cooldown will arrive in between; when one does, the matured
+reservation either sends into it or has to be handed back. So a waiter now
+computes when the bucket will next hold enough weight from its current level and
+rate, sleeps until then (or until a deadline moves, or its context ends), and
+claims the weight with the non-blocking `AllowN` only at the moment of sending,
+under the same lock that publishes deadlines. A refusing cooldown is checked
+*before* pacing, so a request waiting hours for a very slow private bucket is
+refused the moment one is published rather than at the end of its wait, and a
+wait too long for a `time.Duration` blocks on the context instead of becoming a
+negative timer that spins. The bucket and its settings are unchanged — the same
+process-wide limiter for every Loader without `WithRateLimit`, a private one for
+each that has it.
 
 A 418 is reported as `*vision.RateLimitError` with `Banned` set, and its
 `Unwrap` returns **both** `ErrRateLimited` and `ErrIPBanned`. Those are
@@ -592,10 +658,10 @@ The burst follows the rate by rule instead of by constant. `vision.BurstFor` is
 half a second's worth, floored at one klines call, and at the default rate it
 yields exactly `DefaultBurst` — so the shipped policy is one number and a rule
 rather than two constants that can drift apart. The floor is the part with teeth:
-`rate.Limiter.WaitN` returns an error rather than waiting when the weight exceeds
-the burst, so a bucket smaller than one call would refuse every request forever
-instead of pacing it, which is precisely the failure a caller asking for a very
-low rate is least expecting.
+a bucket smaller than one call can never hold one, so admission refuses every
+request outright instead of pacing it — as `rate.Limiter.WaitN` did before it —
+which is precisely the failure a caller asking for a very low rate is least
+expecting.
 
 The option opts out of the process-wide limiter, and that is the one thing to
 know before reaching for it. A loader built without it shares one bucket with
@@ -710,11 +776,16 @@ starts eight goroutines passes just as happily when the deduplication is missing
 reaches this layer, `internal/vision` has already retried four times with
 backoff, so a 429 that survives is not a statement about one request — it says
 the pool is too wide or the range too large, and only the layer holding the pool
-can act on that. A shared gate closes for the server's own `Retry-After`, clamped
-to `[1 s, 60 s]` and never shortened by a second worker hitting the same 429, and
-the chunk is retried at most twice. HTTP 418 is the exception: the address is
-barred for two minutes to three days, so waiting is not a strategy and retrying
-earns the next, longer one. It is reported immediately.
+can act on that. For the bucket, a shared gate closes for the server's own
+`Retry-After`, clamped to `[1 s, 60 s]` and never shortened by a second worker
+hitting the same 429, and the chunk is retried at most twice. For the REST
+endpoint the holding back is already done by the REST cooldown, which governs
+REST requests only, so the gate stays open and archive downloads carry on: a
+throttle whose cooldown waits (60 s or less) has its chunk retried at most twice,
+each retry waiting out the cooldown before it is sent, and one whose cooldown
+refuses (more than 60 s) is reported at once. HTTP 418 is the exception on both:
+the address is barred for two minutes to three days, so waiting is not a
+strategy and retrying earns the next, longer one. It is reported immediately.
 
 The clamp exists on both sides. `RateLimitError.RetryAfter` is reported verbatim
 and can be zero — Binance sending none, or an HTTP-date a fast clock reads as

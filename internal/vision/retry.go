@@ -2,7 +2,9 @@ package vision
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"strconv"
@@ -36,13 +38,25 @@ import (
 
 // Retry tuning that is not worth a knob.
 const (
-	// maxRetryAfter caps how long a Retry-After header can park us.
+	// maxRetryAfter is the longest Retry-After this package will sit out
+	// inside one request before trying it again.
 	//
 	// The header is the server's own instruction and is normally honoured
 	// exactly — it knows better than any local guess when it will be ready.
-	// The cap exists because a misconfigured proxy answering "Retry-After:
-	// 86400" would otherwise hang a backtest for a day. Beyond this, failing
-	// and letting the caller decide is the better answer.
+	// What happens past this differs by host, and the difference is the fix for
+	// finding 1 of the 2026-12-01 review:
+	//
+	//   - The bucket (listings and archives) clamps the hint to this value and
+	//     retries. A static file server publishes no quota, so the only cost of
+	//     retrying a little early is one more refusal, and a misconfigured proxy
+	//     answering "Retry-After: 86400" must not hang a backtest for a day.
+	//   - The REST endpoint does not retry at all past this value. The request
+	//     goes back to its caller on the first response that carries such a
+	//     hint, and the full hint becomes a shared cooldown for every REST
+	//     request on the Loader — see [Policy.Observe] and throttle.go. Clamping
+	//     there was the bug: a 50 s hint retried after 30 s lands inside the
+	//     window Binance said was closed, and Binance documents that a client
+	//     which keeps doing that is banned.
 	maxRetryAfter = 30 * time.Second
 )
 
@@ -94,6 +108,9 @@ type Policy struct {
 	// an HTTP-date Retry-After header into a duration. It is injected for the
 	// same reason as After — a test asserting on a date-form Retry-After must
 	// not depend on what time it is when the suite runs.
+	//
+	// The REST cooldown keeps a clock of its own (see [Cooldown]), because it
+	// measures deadlines across many requests rather than one delay inside one.
 	Now func() time.Time
 
 	// Reserve, when set, is called before every attempt and must not return
@@ -123,7 +140,32 @@ type Policy struct {
 	// does. When it does not have room, waiting is not a duplicated penalty —
 	// it is the pipeline being over budget, which is the one condition this
 	// hook exists to notice.
+	//
+	// For the REST endpoint it is also the cooldown check. [NewAPI] installs a
+	// function that refuses or holds the attempt while a server-requested
+	// cooldown is in force, and only then commits weight to the limiter — so a
+	// refused attempt spends nothing. See throttle.go.
 	Reserve func(context.Context) error
+
+	// Observe, when set, is shown every response the moment it arrives —
+	// before its body is touched and before any decision about retrying it.
+	// Returning true hands the response straight back to the caller, body
+	// unread, with no further attempt.
+	//
+	// It is the REST-only half of the retry policy, and nil everywhere else,
+	// which is how archive downloads and listings keep exactly the behaviour
+	// described on [maxRetryAfter]. [NewAPI] installs one that publishes the
+	// shared cooldown for a throttle response and hands back any response whose
+	// Retry-After is longer than this loop is willing to wait.
+	//
+	// # Why at receipt, and not after the retry loop
+	//
+	// Because that is the only moment every concurrent REST request can still
+	// be told in time. A 429 seen by one request says the whole address is over
+	// budget; if the deadline were published only when the loop gave up, every
+	// other worker would keep sending for the several seconds the loop spent
+	// retrying — exactly the behaviour Binance answers with a ban.
+	Observe func(*http.Response) (handBack bool)
 }
 
 // DefaultPolicy is the retry behaviour used when a caller passes the zero
@@ -370,6 +412,13 @@ func doWithRetry(ctx context.Context, client *http.Client, req *http.Request, p 
 		}
 
 		resp, err := client.Do(attemptReq)
+
+		// The REST policy sees the response first, before anything below can
+		// drain it or decide to try again. See Policy.Observe.
+		if err == nil && p.Observe != nil && p.Observe(resp) {
+			return resp, nil
+		}
+
 		switch {
 		case err != nil:
 			// A cancelled or expired context is not a failure to retry — it
@@ -442,39 +491,149 @@ func retryableStatus(code int) bool {
 	}
 }
 
-// retryAfter interprets the Retry-After header, which RFC 9110 defines in two
-// forms that look nothing alike:
+// retryAfter interprets the Retry-After header as a delay, for the callers that
+// only want a number: the bucket's retry loop and its error report.
+//
+// A hint too large to represent is reported as the largest delay there is,
+// which every one of those callers clamps — that keeps the bucket's existing
+// "an absurd hint is capped" behaviour, now without the overflow described on
+// [parseRetryAfter]. The REST path needs the distinction and uses that
+// function directly.
+func retryAfter(header string, now time.Time) (time.Duration, bool) {
+	h := parseRetryAfter(header, now)
+
+	switch h.kind {
+	case hintValid:
+		return h.delay, true
+	case hintUnbounded:
+		return maxDuration, true
+	case hintAbsent, hintInvalid:
+		return 0, false
+	}
+
+	return 0, false
+}
+
+// maxDuration is the longest delay a time.Duration can hold: about 292 years.
+const maxDuration = time.Duration(math.MaxInt64)
+
+// hintKind is what a Retry-After header turned out to be.
+//
+// Four answers rather than the two a (duration, ok) pair can give, because the
+// REST cooldown treats each one differently. Absent and invalid both fall back
+// to the ordinary delay and are kept apart only so that a diagnostic can say
+// which; an unbounded hint is the one that must never be rounded down to a
+// number, since rounding it is what would make it expire.
+type hintKind uint8
+
+const (
+	hintAbsent    hintKind = iota // no header at all
+	hintInvalid                   // a header in neither RFC 9110 form, or negative
+	hintValid                     // a delay that fits in a time.Duration
+	hintUnbounded                 // syntactically valid, positive, and too large to represent
+)
+
+// retryHint is one parsed Retry-After header.
+type retryHint struct {
+	kind hintKind
+
+	// delay is the hint as a duration when kind is hintValid, and zero
+	// otherwise. A date already in the past is a valid zero.
+	delay time.Duration
+
+	// raw is the header exactly as received, kept for diagnostics: an
+	// unbounded hint is reported in its own words rather than as a number this
+	// package could not hold.
+	raw string
+}
+
+// usable reports whether the hint names a delay the cooldown can honour as a
+// number. An unbounded hint is deliberately not usable: it is handled as its
+// own case rather than as "a very long delay".
+func (h retryHint) usable() bool { return h.kind == hintValid }
+
+// parseRetryAfter interprets the Retry-After header, which RFC 9110 defines in
+// two forms that look nothing alike:
 //
 //	Retry-After: 120                                (delta seconds)
 //	Retry-After: Wed, 18 Aug 2026 07:28:00 GMT      (an HTTP date)
 //
 // Both are in live use, so both are handled. A header that parses as neither is
-// reported as absent rather than as an error: a malformed hint should fall back
-// to the ordinary backoff, never fail the request.
-func retryAfter(header string, now time.Time) (time.Duration, bool) {
+// reported as invalid rather than as an error: a malformed hint should fall back
+// to the ordinary delay, never fail the request.
+//
+// # The overflow this guards
+//
+// The first version converted with time.Duration(secs) * time.Second. A
+// time.Duration is int64 nanoseconds, so any delta above about 9.2 billion
+// seconds wraps around — "Retry-After: 10000000000" became a *negative* delay,
+// which the loop then floored to half a second. A server asking for centuries
+// got the shortest wait there is. The comparison below happens on the seconds,
+// before the multiplication, so nothing can wrap. A value too large even for
+// int64 is the same case: strconv reports it as a range error on input that is
+// otherwise well formed, which is what distinguishes it from garbage.
+//
+// An HTTP date cannot wrap — time.Time.Sub saturates rather than overflowing —
+// so a saturated difference is what marks a date too far away to represent.
+func parseRetryAfter(header string, now time.Time) retryHint {
+	h := retryHint{raw: header}
+
 	if header == "" {
-		return 0, false
+		h.kind = hintAbsent
+
+		return h
 	}
 
-	if secs, err := strconv.Atoi(header); err == nil {
-		if secs < 0 {
-			return 0, false
+	secs, err := strconv.ParseInt(header, 10, 64)
+
+	switch {
+	case err == nil:
+		switch {
+		case secs < 0:
+			h.kind = hintInvalid
+		case secs > int64(maxDuration/time.Second):
+			h.kind = hintUnbounded
+		default:
+			h.kind = hintValid
+			h.delay = time.Duration(secs) * time.Second
 		}
 
-		return time.Duration(secs) * time.Second, true
+		return h
+
+	case errors.Is(err, strconv.ErrRange):
+		// Digits, and too many of them. A leading minus is a negative number
+		// that happens to be enormous, which is no more valid than "-5".
+		if header[0] == '-' {
+			h.kind = hintInvalid
+		} else {
+			h.kind = hintUnbounded
+		}
+
+		return h
 	}
 
 	// http.ParseTime accepts all three date formats HTTP allows, which is why
 	// it exists rather than a bare time.Parse with one layout.
-	t, err := http.ParseTime(header)
-	if err != nil {
-		return 0, false
+	t, perr := http.ParseTime(header)
+	if perr != nil {
+		h.kind = hintInvalid
+
+		return h
 	}
 
-	// A date already in the past means "retry now", not "retry in the past".
-	if d := t.Sub(now); d > 0 {
-		return d, true
+	d := t.Sub(now)
+
+	switch {
+	case d == maxDuration:
+		h.kind = hintUnbounded
+	case d > 0:
+		h.kind = hintValid
+		h.delay = d
+	default:
+		// A date already in the past means "retry now", not "retry in the
+		// past".
+		h.kind = hintValid
 	}
 
-	return 0, true
+	return h
 }

@@ -33,7 +33,10 @@ func newTestRESTFetcher(t *testing.T, handler http.HandlerFunc) restFetcher {
 	t.Cleanup(srv.Close)
 
 	return restFetcher{
-		api: vision.NewAPI(srv.URL, srv.Client(), fastPolicy(), vision.NewLimiter(1e6, 1e6)),
+		// The cooldown runs on a jumpClock, so a throttle status in a test
+		// here costs no real time. See loader_test.go.
+		api: vision.NewAPI(srv.URL, srv.Client(), fastPolicy(), vision.NewLimiter(1e6, 1e6),
+			newJumpClock().cooldown()),
 		// Discarding rather than nil. A nil *slog.Logger panics the moment a
 		// handler sends the used-weight header, which is a failure this helper
 		// would hand to whichever test happened to add one — so the default is
@@ -554,6 +557,23 @@ func TestRESTTranslatesTransportErrors(t *testing.T) {
 			name:   "418 is a ban, and still a rate limit",
 			status: http.StatusTeapot,
 			want:   []error{ErrRateLimited, ErrIPBanned},
+		},
+		{
+			// Finding 4 of the 2026-12-01 review. Binance documents a REST
+			// 403 as its web application firewall refusing the address, so
+			// the caller's Request is not at fault and the answer is to slow
+			// down. It used to arrive as ErrInvalidRequest.
+			name:      "403 is the firewall asking the pipeline to slow down",
+			status:    http.StatusForbidden,
+			body:      "<html><title>403 Forbidden</title></html>",
+			want:      []error{ErrRateLimited},
+			wantNotIs: []error{ErrInvalidRequest, ErrIPBanned, ErrNotAvailable},
+		},
+		{
+			name:      "an empty 403 is the same",
+			status:    http.StatusForbidden,
+			want:      []error{ErrRateLimited},
+			wantNotIs: []error{ErrInvalidRequest},
 		},
 		{
 			name:   "an unknown symbol is the caller's bug",

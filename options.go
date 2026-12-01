@@ -149,8 +149,14 @@ type loaderConfig struct {
 	limiter *rate.Limiter
 
 	// minPause and maxPause bound how long a rate limit closes the gate for.
-	// Defaulted from the constants in loader.go.
+	// Defaulted from the constants in loader.go. minPause is also the REST
+	// cooldown's floor.
 	minPause, maxPause time.Duration
+
+	// cooldownNow and cooldownAfter are the REST cooldown's clock and timer.
+	// Nil means the real ones, which is what production always uses.
+	cooldownNow   func() time.Time
+	cooldownAfter func(time.Duration) <-chan time.Time
 }
 
 // defaultLoaderConfig is the configuration a [Loader] built with no options
@@ -463,6 +469,20 @@ func withPolicy(p vision.Policy) Option {
 func withPauseBounds(minPause, maxPause time.Duration) Option {
 	return optionFunc(func(c *loaderConfig) error {
 		c.minPause, c.maxPause = minPause, maxPause
+
+		return nil
+	})
+}
+
+// withCooldownClock replaces the REST cooldown's clock and timer.
+//
+// Tests that drive an httptest.Server cannot run inside a testing/synctest
+// bubble, so a REST cooldown would otherwise cost them real seconds. They pass
+// a clock that advances by exactly what it is asked to wait and fires at once,
+// which keeps the waits exact and free. See vision.Cooldown.
+func withCooldownClock(now func() time.Time, after func(time.Duration) <-chan time.Time) Option {
+	return optionFunc(func(c *loaderConfig) error {
+		c.cooldownNow, c.cooldownAfter = now, after
 
 		return nil
 	})

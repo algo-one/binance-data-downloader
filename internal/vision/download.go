@@ -48,9 +48,13 @@ var (
 	// to branch on and not a failure.
 	ErrNotFound = errors.New("object not found")
 
-	// ErrRateLimited reports a 429 that survived the retry policy. Reaching
-	// this means backing off inside one request was not enough and the caller
-	// should slow the whole pipeline down.
+	// ErrRateLimited reports that the server asked this address to slow down:
+	// a 429 that survived the retry policy, a REST 429 whose Retry-After was
+	// too long to retry inside one request, a REST 403 (Binance's web
+	// application firewall), or a REST request refused locally because one of
+	// those published a cooldown that is still running. Reaching this means
+	// backing off inside one request was not enough and the caller should slow
+	// the whole pipeline down.
 	//
 	// Errors carrying it are [*RateLimitError], which also reports how long the
 	// server asked for; errors.Is finds this sentinel through that type's
@@ -59,8 +63,9 @@ var (
 	ErrRateLimited = errors.New("rate limited")
 )
 
-// RateLimitError is a 429 that outlived the retry policy, together with the
-// server's own estimate of when it will be ready again.
+// RateLimitError is a throttle the retry policy could not ride out — or, for
+// the REST endpoint, a request the shared cooldown refused to send — together
+// with the server's own estimate of when it will be ready again.
 //
 // # Why the duration needs a type
 //
@@ -109,6 +114,41 @@ type RateLimitError struct {
 	// offences, so the right response is to stop rather than to back off: a
 	// retry cannot outlast it and does earn the next one. See klines.go.
 	Banned bool
+
+	// The fields below are set only by the REST endpoint, whose throttles are
+	// governed by the cooldown in throttle.go. The bucket leaves them zero.
+
+	// Status is the HTTP status that signalled the throttle: 429, 403 or 418.
+	// A 403 is Binance's web application firewall rather than its weight
+	// counter, which is worth seeing in a message even though the response to
+	// both is the same.
+	Status int
+
+	// Cooldown reports that the REST cooldown already holds every later REST
+	// request on this Loader for as long as the server asked. The layer above
+	// must not pause anything else on its account — archive downloads are not
+	// part of the quota — and may retry the chunk when FailFast is false,
+	// because the retry will wait at the cooldown before it is sent.
+	Cooldown bool
+
+	// FailFast reports that the cooldown is one that refuses rather than
+	// waits: a ban, a hint longer than [MaxCooldownWait], or one too large to
+	// represent. Retrying the chunk would only be refused again.
+	FailFast bool
+
+	// Refused reports that no request was sent: a cooldown published by an
+	// earlier response refused this one before it left. RetryAfter is then
+	// what remains of that cooldown.
+	Refused bool
+
+	// Unbounded reports a Retry-After that was well formed and too large for
+	// any duration — RetryAfter holds the largest one there is, and Hint the
+	// header as received. REST requests on this Loader are refused from then
+	// on, because no instant exists at which such a cooldown would end.
+	Unbounded bool
+
+	// Hint is the Retry-After header exactly as received, or empty.
+	Hint string
 }
 
 func (e *RateLimitError) Error() string {
@@ -117,11 +157,32 @@ func (e *RateLimitError) Error() string {
 		cause = ErrIPBanned
 	}
 
-	if e.RetryAfter > 0 {
-		return fmt.Sprintf("%q: %s, retry after %s", e.Key, cause, e.RetryAfter)
+	// The prefix: what was throttled, and by which status when it is not the
+	// usual 429. A refused request names no key of its own — the retry loop
+	// wraps it with the URL that was not sent.
+	prefix := ""
+	if e.Key != "" {
+		prefix = fmt.Sprintf("%q: ", e.Key)
 	}
 
-	return fmt.Sprintf("%q: %s", e.Key, cause)
+	if e.Status == http.StatusForbidden {
+		prefix += "HTTP 403 (web application firewall): "
+	}
+
+	switch {
+	case e.Unbounded && e.Refused:
+		return fmt.Sprintf("%s%s: request not sent; an earlier response asked for Retry-After %q, "+
+			"longer than any delay this process can represent", prefix, cause, e.Hint)
+	case e.Unbounded:
+		return fmt.Sprintf("%s%s: Retry-After %q is longer than any delay this process can represent; "+
+			"no further REST request will be sent", prefix, cause, e.Hint)
+	case e.Refused:
+		return fmt.Sprintf("%s%s: request not sent; cooldown has %s left", prefix, cause, e.RetryAfter.Round(time.Millisecond))
+	case e.RetryAfter > 0:
+		return fmt.Sprintf("%s%s, retry after %s", prefix, cause, e.RetryAfter)
+	}
+
+	return prefix + cause.Error()
 }
 
 // Unwrap is what makes errors.Is(err, ErrRateLimited) true for this type.

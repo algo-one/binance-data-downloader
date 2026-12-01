@@ -124,9 +124,11 @@ var defaultLimiter = sync.OnceValue(func() *rate.Limiter {
 // refills nothing, and a zero burst rejects every call outright.
 //
 // It returns *rate.Limiter rather than a wrapper type. A wrapper would exist
-// only to rename WaitN, and this package's own constants already carry the
-// domain meaning: the unit is weight, and one klines call is [KlinesWeight] of
-// it.
+// only to rename its methods, and this package's own constants already carry
+// the domain meaning: the unit is weight, and one klines call is
+// [KlinesWeight] of it. What spends from it is the REST cooldown's admission
+// check in throttle.go, which claims weight with AllowN at the moment of
+// sending rather than reserving it in advance with WaitN.
 func NewLimiter(ratePerSecond float64, burst int) *rate.Limiter {
 	if ratePerSecond <= 0 {
 		ratePerSecond = DefaultWeightPerSecond
@@ -152,10 +154,10 @@ func NewLimiter(ratePerSecond float64, burst int) *rate.Limiter {
 // number and a rule, so a caller who lowers the rate gets a proportionally
 // smaller spike rather than the shipped burst on top of their slower refill.
 //
-// The floor matters more than it looks. rate.Limiter.WaitN returns an error
-// rather than waiting when n exceeds the burst, so a bucket smaller than
-// [KlinesWeight] would fail every klines call forever instead of pacing it —
-// the failure mode a caller asking for a very low rate is least expecting.
+// The floor matters more than it looks. A bucket smaller than [KlinesWeight]
+// can never hold one klines call, so admission refuses every call outright
+// rather than pacing it — as rate.Limiter.WaitN did before it — which is the
+// failure mode a caller asking for a very low rate is least expecting.
 func BurstFor(ratePerSecond float64) int {
 	burst := int(ratePerSecond / 2)
 

@@ -27,13 +27,28 @@ const oneRow = `[1704067200000,"42283.58000000","42554.57000000","42261.02000000
 // The limiter is deliberately loose here. Its own behaviour is pinned in
 // limiter_test.go; letting it also pace these tests would make every assertion
 // about URLs and status codes depend on a rate calculation as well.
+//
+// The REST cooldown runs on a jumpClock, so a 429 that publishes one costs no
+// real time: a wait advances the clock by exactly its length and returns.
 func newTestAPI(t *testing.T, handler http.HandlerFunc) *API {
+	t.Helper()
+
+	api, _ := newClockedTestAPI(t, handler)
+
+	return api
+}
+
+// newClockedTestAPI is newTestAPI that also returns the cooldown's clock, for
+// tests that assert on what the cooldown waited.
+func newClockedTestAPI(t *testing.T, handler http.HandlerFunc) (*API, *jumpClock) {
 	t.Helper()
 
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 
-	return NewAPI(srv.URL, srv.Client(), testPolicy(), NewLimiter(1e6, 1e6))
+	clk := newJumpClock()
+
+	return NewAPI(srv.URL, srv.Client(), testPolicy(), NewLimiter(1e6, 1e6), clk.cooldown()), clk
 }
 
 // jsonHandler answers every request with body and the given status.
@@ -375,11 +390,36 @@ func TestKlinesStatusErrors(t *testing.T) {
 			// class of the status, not on whether the server chose to say
 			// anything. This used to arrive untyped, so a caller could branch
 			// on "this is my bug" only when Binance felt like sending JSON.
+			//
+			// This case used a 403 until the 2026-12-01 review. A 403 is the
+			// one 4xx that is not about the request — see the cases below —
+			// so the rule is pinned on a status that still is.
 			name:      "an unexplained 4xx is still the caller's",
-			status:    http.StatusForbidden,
+			status:    http.StatusUnauthorized,
 			body:      "<html>blocked</html>",
 			wantIs:    []error{ErrBadRequest},
 			wantIsNot: []error{ErrServerError},
+		},
+		{
+			// Finding 4 of the 2026-12-01 review. Binance documents 403 as
+			// its web application firewall refusing the address — for a
+			// limit, or as a security block — so the request was fine and the
+			// answer is to stop sending. It used to be ErrBadRequest, which
+			// the root package reports as the caller's malformed Request.
+			name:      "a 403 from the firewall is a throttle, even as HTML",
+			status:    http.StatusForbidden,
+			body:      "<html><title>403 Forbidden</title></html>",
+			wantIs:    []error{ErrRateLimited},
+			wantIsNot: []error{ErrBadRequest, ErrIPBanned, ErrServerError},
+			// The body is not read, so the message names the condition
+			// rather than quoting whatever the firewall said.
+			wantMessage: "web application firewall",
+		},
+		{
+			name:      "an empty 403 is a throttle too",
+			status:    http.StatusForbidden,
+			wantIs:    []error{ErrRateLimited},
+			wantIsNot: []error{ErrBadRequest},
 		},
 		{
 			// The parse reads a document-sized prefix rather than a
@@ -463,7 +503,7 @@ func TestKlinesSpendsQuotaPerRequestNotPerCall(t *testing.T) {
 
 	lim := NewLimiter(1, 4*KlinesWeight)
 
-	api := NewAPI(srv.URL, srv.Client(), testPolicy(), lim)
+	api := NewAPI(srv.URL, srv.Client(), testPolicy(), lim, Cooldown{})
 
 	_, err := api.Klines(t.Context(), KlineQuery{Symbol: "BTCUSDT", Interval: "1h"})
 	if !errors.Is(err, ErrServerError) {
@@ -626,15 +666,17 @@ func TestKlinesPacesItselfAgainstTheLimiter(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	api := NewAPI(srv.URL, srv.Client(), testPolicy(), lim)
+	api := NewAPI(srv.URL, srv.Client(), testPolicy(), lim, Cooldown{})
 
 	if _, err := api.Klines(t.Context(), KlineQuery{Symbol: "BTCUSDT", Interval: "1h"}); err != nil {
 		t.Fatalf("first call: %v", err)
 	}
 
-	// Given a context that expires long before the bucket refills, rate.Limiter
+	// Given a context that expires long before the bucket refills, admission
 	// works out that the wait cannot fit and refuses immediately rather than
-	// sleeping — so this costs no real time.
+	// sleeping — so this costs no real time. rate.Limiter.WaitN did the same;
+	// the admission check in throttle.go kept the courtesy when it stopped
+	// reserving.
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 
@@ -664,8 +706,8 @@ func TestKlinesPacesItselfAgainstTheLimiter(t *testing.T) {
 func TestKlinesDefaultsAreShared(t *testing.T) {
 	t.Parallel()
 
-	a := NewAPI("", nil, Policy{}, nil)
-	b := NewAPI("", nil, Policy{}, nil)
+	a := NewAPI("", nil, Policy{}, nil, Cooldown{})
+	b := NewAPI("", nil, Policy{}, nil, Cooldown{})
 
 	if a.client != b.client {
 		t.Error("two APIs hold different http.Clients, so they do not share a connection pool")
@@ -680,6 +722,20 @@ func TestKlinesDefaultsAreShared(t *testing.T) {
 
 	if a.policy.Reserve == nil || b.policy.Reserve == nil {
 		t.Error("an API was built with no reservation on its policy, so its requests are unpaced")
+	}
+
+	// The cooldown is the opposite: per API, because it is what one Loader
+	// learned from the server. Sharing the limiter must not share it.
+	if a.throttle == b.throttle {
+		t.Error("two APIs share one cooldown")
+	}
+
+	if a.throttle.lim != b.throttle.lim {
+		t.Error("two default APIs pace against different limiters")
+	}
+
+	if a.policy.Observe == nil {
+		t.Error("an API was built with no Observe hook, so a throttle publishes no cooldown")
 	}
 
 	if a.baseURL != DefaultAPIBaseURL {

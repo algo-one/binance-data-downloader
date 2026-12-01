@@ -95,13 +95,27 @@ var (
 	// parser does not understand, and retrying will produce the same bytes.
 	ErrCorruptArchive = errors.New("corrupt archive")
 
-	// ErrRateLimited reports that Binance asked us to slow down — HTTP 429, or
-	// 418 after repeated 429s. The REST tail of a request is the only place
-	// this can occur; the bulk archives are static files and are not limited.
+	// ErrRateLimited reports that Binance asked us to slow down — HTTP 429,
+	// HTTP 403 from the REST endpoint (Binance's web application firewall
+	// refusing the address, for a limit or as a security block), or 418 after
+	// repeated 429s. In practice it comes from the REST tail of a request; the
+	// bulk archives are static files with no published quota.
 	//
 	// It is a distinct sentinel because it is the one failure where the right
 	// response is to wait rather than to give up or to try elsewhere. A 418
 	// carries [ErrIPBanned] as well, for the case where waiting is not enough.
+	//
+	// # How long the Loader waits before reporting it
+	//
+	// A REST throttle starts a cooldown shared by every REST request on the
+	// Loader, for the server's full Retry-After (or one second when it gives
+	// none). Up to a minute, requests wait it out and the affected chunk is
+	// retried twice before this is returned. Longer than a minute, it is
+	// returned at once — and every REST request on that Loader is refused with
+	// it, without being sent, until the cooldown ends. A Retry-After too
+	// large to represent refuses REST requests for the life of the Loader. A
+	// ban that names its length bars REST requests the same way, for all of
+	// it. Archive downloads are not held back by any of this.
 	ErrRateLimited = errors.New("rate limited")
 
 	// ErrIPBanned reports an HTTP 418: Binance has barred this IP address
@@ -119,5 +133,9 @@ var (
 	// a history download also locks out anything else on the same host — a live
 	// trading bot, most expensively — which is why internal/vision paces this
 	// endpoint preventatively rather than reacting once this arrives.
+	//
+	// It is returned at once and never retried. When Binance says how long the
+	// ban lasts, every later REST request on the same Loader is refused with
+	// it, unsent, until then; when it does not, no length is assumed.
 	ErrIPBanned = errors.New("ip banned")
 )

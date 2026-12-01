@@ -521,12 +521,93 @@ func TestDoWithRetryCapsAnAbsurdRetryAfter(t *testing.T) {
 	// lands on to the millisecond is the same herd in slower motion, so the
 	// bound the constant states is on what the *header* can ask for rather than
 	// on the final delay.
+	//
+	// This is the bucket's behaviour — a policy with no Observe hook — and it
+	// is deliberately unchanged by the REST fix below. The count is asserted
+	// too: a loop over the recorded waits passes just as happily when there
+	// are none.
 	want := maxRetryAfter + p.BaseDelay
+
+	if got := len(*delays); got != p.MaxAttempts-1 {
+		t.Fatalf("waited %d times, want %d: the bucket still retries past the cap", got, p.MaxAttempts-1)
+	}
 
 	for i, d := range *delays {
 		if d != want {
 			t.Errorf("wait %d = %v, want the %v cap plus jitter (%v)", i+1, d, maxRetryAfter, want)
 		}
+	}
+}
+
+// TestDoWithRetryHandsBackAnOverCapResponse is finding 1 of the 2026-12-01
+// review at the layer where it lived. With the REST policy's Observe hook
+// installed, a retryable response whose Retry-After is past the loop's limit
+// comes back on the first attempt — no wait, no second request — with its body
+// still unread and available to whoever classifies it.
+//
+// It used to be clamped to 30 s and sent again three times, each one inside the
+// window the server had said was closed.
+func TestDoWithRetryHandsBackAnOverCapResponse(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		status int
+		hint   string
+	}{
+		{"a 429 asking for 50 s", http.StatusTooManyRequests, "50"},
+		{"a 429 asking for 90 s", http.StatusTooManyRequests, "90"},
+		{"a 503 asking for 45 s", http.StatusServiceUnavailable, "45"},
+		{"a 429 whose hint overflows", http.StatusTooManyRequests, "10000000000"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			const body = `{"code":-1003,"msg":"Too much request weight used"}`
+
+			var calls atomic.Int32
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Retry-After", tt.hint)
+				w.WriteHeader(tt.status)
+				_, _ = w.Write([]byte(body))
+			}))
+			t.Cleanup(srv.Close)
+
+			clk := newJumpClock()
+			th := newThrottle(NewLimiter(1e6, 1e6), clk.cooldown())
+
+			p, delays := recordingPolicy()
+			p.Reserve = th.admit
+			p.Observe = th.observe
+
+			resp, err := doWithRetry(t.Context(), srv.Client(), newTestRequest(t, t.Context(), srv.URL), p)
+			if err != nil {
+				t.Fatalf("doWithRetry: %v", err)
+			}
+
+			defer drainAndClose(resp)
+
+			if resp.StatusCode != tt.status {
+				t.Errorf("status = %d, want %d", resp.StatusCode, tt.status)
+			}
+
+			if got := calls.Load(); got != 1 {
+				t.Errorf("server saw %d requests, want 1", got)
+			}
+
+			if len(*delays) != 0 || len(clk.recorded()) != 0 {
+				t.Errorf("waited %v in the loop and %v at the cooldown, want no wait", *delays, clk.recorded())
+			}
+
+			got, err := io.ReadAll(resp.Body)
+			if err != nil || string(got) != body {
+				t.Errorf("body = %q, %v; want it handed back unread", got, err)
+			}
+		})
 	}
 }
 

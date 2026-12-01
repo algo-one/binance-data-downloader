@@ -50,15 +50,17 @@ import (
 )
 
 const (
-	// maxPipelinePauses is how many times one chunk may pause the whole
-	// pipeline for a rate limit before its error is reported instead.
+	// maxPipelinePauses is how many times one chunk may be retried after a
+	// rate limit before its error is reported instead.
 	//
-	// The retry policy inside internal/vision has already made four attempts
-	// with backoff by the time anything reaches here, so a 429 that survives
-	// to this layer is not a hiccup — it says the pipeline as a whole is going
-	// too fast. Pausing everybody is the right response to that, and doing it
-	// without bound is a hang: a server that answers 429 forever would be
-	// waited on forever, and the caller would have no error to look at.
+	// By the time anything reaches here internal/vision has either made four
+	// attempts with backoff, or handed the response straight back because the
+	// server asked for longer than it will wait inside one request. Either way
+	// the throttle is not a hiccup — it says the pipeline as a whole is going
+	// too fast. Holding everybody back is the right response to that, and
+	// doing it without bound is a hang: a server that answers 429 forever
+	// would be waited on forever, and the caller would have no error to look
+	// at.
 	maxPipelinePauses = 2
 
 	// minPipelinePause and maxPipelinePause bound what a Retry-After header
@@ -71,8 +73,16 @@ const (
 	// overloaded. The ceiling exists because the value is somebody else's
 	// number: a misconfigured proxy answering "retry after 24 hours" must not
 	// be able to hang a backtest until tomorrow.
-	minPipelinePause = 1 * time.Second
-	maxPipelinePause = 60 * time.Second
+	//
+	// These bound the pause for the bucket (archives and listings). The REST
+	// endpoint has its own cooldown in internal/vision/throttle.go, which
+	// shares both numbers: the floor is passed to it as its minimum, and the
+	// ceiling is its [vision.MaxCooldownWait] — past which REST requests are
+	// refused promptly for the server's full hint rather than paused for a
+	// clamped one, because the REST endpoint is where an early retry earns a
+	// ban.
+	minPipelinePause = vision.DefaultMinCooldown
+	maxPipelinePause = vision.MaxCooldownWait
 )
 
 // Loader fetches candles, caching everything it downloads.
@@ -103,7 +113,9 @@ type Loader struct {
 	// one SetLimit would have given.
 	sem semaphore
 
-	// gate pauses every worker at once when Binance says to slow down.
+	// gate pauses every worker at once when the bucket says to slow down.
+	// The REST endpoint's equivalent is the cooldown inside rest.api, which
+	// holds back REST requests only — see [Loader.pause].
 	gate gate
 
 	// minPause and maxPause bound what a server's Retry-After can talk this
@@ -180,7 +192,14 @@ func NewLoader(opts ...Option) (*Loader, error) {
 		// near-live use is a legitimate thing to want; the day it is wanted, a
 		// public option and a line here are the whole change.
 		rest: restFetcher{
-			api: vision.NewAPI(cfg.apiBaseURL, cfg.client, cfg.policy, cfg.limiter),
+			// The cooldown's floor is the loader's own pause floor, so
+			// that a throttle with no usable hint means the same thing on
+			// either host. Its clock is a test seam and nil in production.
+			api: vision.NewAPI(cfg.apiBaseURL, cfg.client, cfg.policy, cfg.limiter, vision.Cooldown{
+				MinPause: cfg.minPause,
+				Now:      cfg.cooldownNow,
+				After:    cfg.cooldownAfter,
+			}),
 			// The same logger the loader keeps, so the REST quota reading
 			// appears in the same stream as the substitutions and pauses it
 			// helps explain.
@@ -761,16 +780,23 @@ consume:
 	}
 }
 
-// work fetches one planned chunk, pausing the whole pipeline if Binance says
+// work fetches one planned chunk, holding the pipeline back if Binance says
 // everyone is going too fast.
 //
-// The pause is this layer's business and nowhere else's. internal/vision has
-// already retried the request four times with backoff by the time an error
-// reaches here, and a 429 that outlived that is not a statement about one
-// request — it says the pool is too wide or the range too large, and only the
-// layer holding the pool can act on it. A ban is the exception: HTTP 418 means
-// the address is barred for anything from two minutes to three days, so waiting
-// is not a strategy and retrying earns the next, longer one.
+// For the bucket the pause is this layer's business and nowhere else's.
+// internal/vision has already retried the request four times with backoff by
+// the time an error reaches here, and a 429 that outlived that is not a
+// statement about one request — it says the pool is too wide or the range too
+// large, and only the layer holding the pool can act on it.
+//
+// For the REST endpoint the holding back is already done: internal/vision
+// published a cooldown the moment the throttle arrived, and every REST request
+// on this Loader waits for it or is refused by it. What is left here is whether
+// to try the chunk again — see [Loader.pause].
+//
+// A ban is the exception on both: HTTP 418 means the address is barred for
+// anything from two minutes to three days, so waiting is not a strategy and
+// retrying earns the next, longer one.
 func (l *Loader) work(ctx context.Context, req Request, c plan.Chunk, now time.Time) ([]Kline, error) {
 	for pauses := 0; ; pauses++ {
 		if err := l.gate.wait(ctx); err != nil {
@@ -877,6 +903,28 @@ func (l *Loader) pause(ctx context.Context, err error) bool {
 	var after time.Duration
 	if errors.As(err, &rl) {
 		after = rl.RetryAfter
+
+		// A REST throttle. Its cooldown is already published, for the
+		// server's full number, and it governs REST requests only — so this
+		// gate, which would also stop archive downloads that are not part of
+		// the quota at all, stays open.
+		//
+		// What remains is whether retrying the chunk can help. When the
+		// cooldown is one that refuses — a hint past MaxCooldownWait, or one
+		// too large to represent — a retry would be refused at once, so the
+		// error is reported now instead. That is the prompt failure the owner
+		// chose for long hints: the caller hears about a ten-minute cooldown
+		// immediately, rather than after a pipeline that looked hung.
+		if rl.Cooldown {
+			if rl.FailFast {
+				return false
+			}
+
+			l.logger.WarnContext(ctx, "rate limited; REST requests are held for the server's cooldown",
+				"retry_after", after, "err", err)
+
+			return true
+		}
 	}
 
 	after = min(max(after, l.minPause), l.maxPause)
@@ -1086,7 +1134,13 @@ func (s semaphore) release() {
 }
 
 // gate holds every worker back until an instant, and is how one chunk's rate
-// limit becomes the whole pipeline's problem.
+// limit from the bucket becomes the whole pipeline's problem.
+//
+// The REST endpoint does not use it. Its throttles publish a cooldown inside
+// internal/vision that holds back REST requests only — archive downloads are
+// not part of the REST quota and have no reason to stop — and that cooldown is
+// published the moment the response arrives rather than when a chunk gives
+// up. See internal/vision/throttle.go.
 //
 // The alternative — each worker backing off on its own — is what earns an IP
 // ban: forty workers that each ride out a 429 privately are still forty workers

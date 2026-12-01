@@ -55,6 +55,10 @@ type fakeBinance struct {
 	// what a failing endpoint does.
 	restHandler http.HandlerFunc
 
+	// archiveHandler does the same for the archive host, for tests that need
+	// headers mutate cannot set.
+	archiveHandler http.HandlerFunc
+
 	listCalls, archiveCalls, restCalls atomic.Int64
 
 	listURL, archiveURL, restURL string
@@ -92,6 +96,12 @@ func (f *fakeBinance) start(t *testing.T) {
 
 	archives := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.archiveCalls.Add(1)
+
+		if f.archiveHandler != nil {
+			f.archiveHandler(w, r)
+
+			return
+		}
 
 		name := path.Base(r.URL.Path)
 
@@ -160,6 +170,64 @@ func (f *fakeBinance) loader(t *testing.T, now time.Time, opts ...Option) *Loade
 
 	return l
 }
+
+// jumpClock is the REST cooldown's clock in tests that drive the fake servers.
+//
+// It moves only when something waits on it, by exactly the length of the
+// wait, and then fires at once — so a 50 s cooldown is one recorded wait of
+// 50 s that costs no real time, and the clock has really moved afterwards.
+// These tests drive httptest.Servers, which rules out a testing/synctest
+// bubble: a goroutine blocked on a real socket never counts as durably
+// blocked, so the bubble's clock would not advance. internal/vision has the
+// same helper for the same reason.
+//
+// It suits one flow of control at a time, which is what a single-chunk Fetch
+// is. Interleavings are tested in a bubble in internal/vision instead.
+type jumpClock struct {
+	mu    sync.Mutex
+	now   time.Time
+	waits []time.Duration
+}
+
+func newJumpClock() *jumpClock {
+	return &jumpClock{now: time.Date(2026, time.December, 1, 12, 0, 0, 0, time.UTC)}
+}
+
+func (c *jumpClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.now
+}
+
+func (c *jumpClock) After(d time.Duration) <-chan time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.now = c.now.Add(d)
+	c.waits = append(c.waits, d)
+
+	ch := make(chan time.Time, 1)
+	ch <- c.now
+
+	return ch
+}
+
+// recorded returns a copy of every wait so far.
+func (c *jumpClock) recorded() []time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return append([]time.Duration(nil), c.waits...)
+}
+
+// cooldown is the production REST cooldown on this clock.
+func (c *jumpClock) cooldown() vision.Cooldown {
+	return vision.Cooldown{Now: c.Now, After: c.After}
+}
+
+// option installs this clock on a Loader's REST cooldown.
+func (c *jumpClock) option() Option { return withCooldownClock(c.Now, c.After) }
 
 // archiveNames turns a run of dates into the daily archive file names for them,
 // which is what the bucket listing is built from.
@@ -2190,6 +2258,9 @@ func TestPauseDecidesAndClamps(t *testing.T) {
 		err   error
 		want  bool
 		pause time.Duration
+		// gateClosed is whether a pause that returns true also closes the
+		// gate. True for every bucket throttle; false for a REST one.
+		gateClosed bool
 	}{
 		{
 			name: "an ordinary failure is not a reason to pause",
@@ -2205,28 +2276,52 @@ func TestPauseDecidesAndClamps(t *testing.T) {
 		},
 		{
 			// Inside the clamp, so it passes through untouched.
-			name:  "the server's own Retry-After is honoured",
-			err:   rateLimited(45*time.Second, false),
-			want:  true,
-			pause: 45 * time.Second,
+			name:       "the server's own Retry-After is honoured",
+			err:        rateLimited(45*time.Second, false),
+			want:       true,
+			gateClosed: true,
+			pause:      45 * time.Second,
 		},
 		{
 			// The case options.go spends two paragraphs justifying. Binance
 			// sending no header, or an HTTP-date a fast clock reads as already
 			// elapsed, arrives here as zero — and a zero pause is no pause,
 			// which re-fires every worker at a server that just said stop.
-			name:  "a zero Retry-After is raised to the floor",
-			err:   rateLimited(0, false),
-			want:  true,
-			pause: 30 * time.Second,
+			name:       "a zero Retry-After is raised to the floor",
+			err:        rateLimited(0, false),
+			want:       true,
+			gateClosed: true,
+			pause:      30 * time.Second,
 		},
 		{
 			// Somebody else's number. A misconfigured proxy must not be able to
 			// hang a backtest until tomorrow.
-			name:  "an absurd Retry-After is cut to the ceiling",
-			err:   rateLimited(24*time.Hour, false),
-			want:  true,
-			pause: 90 * time.Second,
+			name:       "an absurd Retry-After is cut to the ceiling",
+			err:        rateLimited(24*time.Hour, false),
+			want:       true,
+			gateClosed: true,
+			pause:      90 * time.Second,
+		},
+		{
+			// A REST throttle whose cooldown waits. The cooldown already holds
+			// every REST request, so the chunk is retried — and this gate,
+			// which would also stop archive downloads, stays open.
+			name: "a REST throttle is retried without closing the gate",
+			err: translateRESTError(&vision.RateLimitError{
+				Key: "k", RetryAfter: 50 * time.Second, Cooldown: true,
+			}),
+			want:       true,
+			gateClosed: false,
+		},
+		{
+			// One whose cooldown refuses: a retry would be refused at once,
+			// so the error is reported now. The owner's choice for long
+			// hints — prompt failure, full cooldown.
+			name: "a REST throttle past MaxCooldownWait is reported at once",
+			err: translateRESTError(&vision.RateLimitError{
+				Key: "k", RetryAfter: 10 * time.Minute, Cooldown: true, FailFast: true,
+			}),
+			want: false,
 		},
 	}
 
@@ -2247,9 +2342,9 @@ func TestPauseDecidesAndClamps(t *testing.T) {
 					t.Fatalf("pause = %v, want %v", got, tt.want)
 				}
 
-				if !tt.want {
+				if !tt.want || !tt.gateClosed {
 					if !l.gate.until.IsZero() {
-						t.Errorf("the gate was closed for an error that is not a reason to pause")
+						t.Errorf("the gate was closed for an error that must not close it")
 					}
 
 					return
@@ -2289,8 +2384,12 @@ func TestRateLimitPausesThenSucceeds(t *testing.T) {
 		},
 	}
 
+	// The REST cooldown honours each 1 s hint for real now, so its clock is
+	// injected to keep those seconds free.
+	clk := newJumpClock()
+
 	l := f.loader(t, utc(2024, 1, 20),
-		withPauseBounds(time.Millisecond, 5*time.Millisecond))
+		withPauseBounds(time.Millisecond, 5*time.Millisecond), clk.option())
 
 	klines, err := l.Fetch(t.Context(), Request{
 		Symbol: "BTCUSDT", Interval: Interval1h, Market: MarketSpot,
@@ -2304,8 +2403,28 @@ func TestRateLimitPausesThenSucceeds(t *testing.T) {
 		t.Fatalf("got %d candles, want 24 — the chunk should have been retried after the pause", len(klines))
 	}
 
-	if got := l.gate.until; got.IsZero() {
-		t.Error("the pipeline was never paused, so the 429 was absorbed somewhere it should not have been")
+	// The REST endpoint is held back by its own cooldown, which every 429
+	// publishes the moment it arrives. This used to assert on the loader's
+	// gate instead; since the 2026-12-01 review that gate is the bucket's,
+	// and closing it for a REST throttle would also have stopped archive
+	// downloads that are not part of the quota at all.
+	if got := l.rest.api.Cooldown().WaitUntil; got.IsZero() {
+		t.Error("no REST cooldown was published, so the 429 was absorbed somewhere it should not have been")
+	}
+
+	if !l.gate.until.IsZero() {
+		t.Error("a REST throttle closed the loader's gate, which holds back archive downloads too")
+	}
+
+	// And it was honoured: every request after a 429 waited out its 1 s.
+	for i, d := range clk.recorded() {
+		if d != time.Second {
+			t.Errorf("cooldown wait %d = %v, want the server's 1s", i+1, d)
+		}
+	}
+
+	if len(clk.recorded()) == 0 {
+		t.Error("no request ever waited for the cooldown")
 	}
 }
 
@@ -2326,8 +2445,9 @@ func TestRateLimitGivesUpRatherThanHanging(t *testing.T) {
 		},
 	}
 
+	// As above: the 1 s hints are honoured, on an injected clock.
 	l := f.loader(t, utc(2024, 1, 20),
-		withPauseBounds(time.Millisecond, 5*time.Millisecond))
+		withPauseBounds(time.Millisecond, 5*time.Millisecond), newJumpClock().option())
 
 	_, err := l.Fetch(t.Context(), Request{
 		Symbol: "BTCUSDT", Interval: Interval1h, Market: MarketSpot,
@@ -2347,6 +2467,185 @@ func TestRateLimitGivesUpRatherThanHanging(t *testing.T) {
 	if got, want := seen.Load(), int64(4*(maxPipelinePauses+1)); got != want {
 		t.Errorf("made %d requests, want %d — the pipeline pause is bounded at %d retries",
 			got, want, maxPipelinePauses)
+	}
+}
+
+// TestRESTThrottleThroughTheLoader is findings 1 and 4 of the 2026-12-01
+// review end to end: what one chunk does when the REST endpoint throttles it,
+// and what a later call on the same Loader finds.
+//
+//   - A 403 is a throttle now, with or without a hint, and the chunk is
+//     retried a bounded number of times — each retry waiting out the full
+//     cooldown, never sent early.
+//   - A hint past a minute fails the chunk at once, and the next call on the
+//     Loader is refused without a request.
+//   - A ban fails at once and bars later calls for its length.
+func TestRESTThrottleThroughTheLoader(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		status int
+		hint   string
+		// wantRequests is what the first Fetch sends; wantWaits what its
+		// retries waited at the cooldown.
+		wantRequests int64
+		wantWaits    []time.Duration
+		wantIs       []error
+		wantIsNot    []error
+		// laterRefused is whether a second Fetch straight afterwards is
+		// refused without a request.
+		laterRefused bool
+	}{
+		{
+			name: "a 50-second 403 on every attempt", status: http.StatusForbidden, hint: "50",
+			wantRequests: 1 + maxPipelinePauses,
+			wantWaits:    []time.Duration{50 * time.Second, 50 * time.Second},
+			wantIs:       []error{ErrRateLimited}, wantIsNot: []error{ErrInvalidRequest, ErrIPBanned},
+		},
+		{
+			// The firewall sends HTML or nothing at all, never Binance's
+			// JSON. No hint means the pause floor, still bounded.
+			name: "a 403 with no hint", status: http.StatusForbidden, hint: "",
+			wantRequests: 1 + maxPipelinePauses,
+			wantWaits:    []time.Duration{minPipelinePause, minPipelinePause},
+			wantIs:       []error{ErrRateLimited}, wantIsNot: []error{ErrInvalidRequest},
+		},
+		{
+			// Over the HTTP loop's 30 s: handed straight back, and the
+			// chunk-level retries wait out the full 50 s each time.
+			name: "a 50-second 429", status: http.StatusTooManyRequests, hint: "50",
+			wantRequests: 1 + maxPipelinePauses,
+			wantWaits:    []time.Duration{50 * time.Second, 50 * time.Second},
+			wantIs:       []error{ErrRateLimited}, wantIsNot: []error{ErrIPBanned},
+		},
+		{
+			name: "a 90-second 429", status: http.StatusTooManyRequests, hint: "90",
+			wantRequests: 1,
+			wantIs:       []error{ErrRateLimited}, wantIsNot: []error{ErrIPBanned},
+			laterRefused: true,
+		},
+		{
+			name: "a ban with a hint", status: http.StatusTeapot, hint: "120",
+			wantRequests: 1,
+			wantIs:       []error{ErrRateLimited, ErrIPBanned},
+			laterRefused: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := &fakeBinance{
+				restHandler: func(w http.ResponseWriter, _ *http.Request) {
+					if tt.hint != "" {
+						w.Header().Set("Retry-After", tt.hint)
+					}
+
+					w.WriteHeader(tt.status)
+					_, _ = w.Write([]byte("<html><title>Access denied</title></html>"))
+				},
+			}
+
+			clk := newJumpClock()
+			l := f.loader(t, utc(2024, 1, 20), clk.option())
+
+			req := Request{
+				Symbol: "BTCUSDT", Interval: Interval1h, Market: MarketSpot,
+				Start: utc(2024, 1, 16), End: upTo(utc(2024, 1, 17)),
+			}
+
+			_, err := l.Fetch(t.Context(), req)
+
+			for _, want := range tt.wantIs {
+				if !errors.Is(err, want) {
+					t.Errorf("error %v is not %v", err, want)
+				}
+			}
+
+			for _, notWant := range tt.wantIsNot {
+				if errors.Is(err, notWant) {
+					t.Errorf("error %v should not be %v", err, notWant)
+				}
+			}
+
+			if got := f.restCalls.Load(); got != tt.wantRequests {
+				t.Errorf("sent %d REST requests, want %d", got, tt.wantRequests)
+			}
+
+			if got := clk.recorded(); !slices.Equal(got, tt.wantWaits) {
+				t.Errorf("waited %v at the cooldown, want %v", got, tt.wantWaits)
+			}
+
+			if !l.gate.until.IsZero() {
+				t.Error("a REST throttle closed the loader's gate, which holds back archive downloads too")
+			}
+
+			if !tt.laterRefused {
+				return
+			}
+
+			// The same Loader, straight afterwards: refused, unsent, with the
+			// same classification.
+			before := f.restCalls.Load()
+
+			_, err = l.Fetch(t.Context(), req)
+
+			for _, want := range tt.wantIs {
+				if !errors.Is(err, want) {
+					t.Errorf("later call: error %v is not %v", err, want)
+				}
+			}
+
+			if got := f.restCalls.Load(); got != before {
+				t.Errorf("later call sent %d requests during the cooldown", got-before)
+			}
+		})
+	}
+}
+
+// TestAnArchiveThrottleLeavesTheRESTCooldownAlone: the bucket is not part of
+// the REST quota, so a throttle from it — even one asking for longer than the
+// REST cooldown would wait — keeps its old handling: the loader's own gate,
+// clamped, and nothing published on the REST side.
+func TestAnArchiveThrottleLeavesTheRESTCooldownAlone(t *testing.T) {
+	t.Parallel()
+
+	f := &fakeBinance{
+		days: archiveNames("BTCUSDT", Interval1h, aggDaily, utc(2024, 1, 15), 1),
+		archiveHandler: func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Retry-After", "90")
+			w.WriteHeader(http.StatusTooManyRequests)
+		},
+	}
+
+	l := f.loader(t, utc(2026, 8, 20), withPauseBounds(time.Millisecond, 5*time.Millisecond))
+
+	_, err := l.Fetch(t.Context(), Request{
+		Symbol: "BTCUSDT", Interval: Interval1h, Market: MarketSpot,
+		Start: utc(2024, 1, 15), End: upTo(utc(2024, 1, 16)),
+	})
+	if !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("got error %v, want one wrapping ErrRateLimited", err)
+	}
+
+	// The bucket's loop still retries four times per call, and the loader
+	// still pauses and retries the chunk.
+	if got, want := f.archiveCalls.Load(), int64(4*(maxPipelinePauses+1)); got != want {
+		t.Errorf("archive host saw %d requests, want %d", got, want)
+	}
+
+	if l.gate.until.IsZero() {
+		t.Error("the bucket throttle did not close the loader's gate")
+	}
+
+	if got := l.rest.api.Cooldown(); got != (vision.CooldownState{}) {
+		t.Errorf("a bucket throttle published a REST cooldown: %+v", got)
+	}
+
+	if f.restCalls.Load() != 0 {
+		t.Error("the archive chunk reached the REST endpoint")
 	}
 }
 
