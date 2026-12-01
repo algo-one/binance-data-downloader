@@ -47,10 +47,11 @@ import (
 // Eight is a compromise between two costs that pull in opposite directions.
 // The work is dominated by network round trips, so more workers finish a long
 // range sooner — the shared http.Client keeps 64 idle connections per host
-// precisely so that a pool this size never re-handshakes. But a worker holds a
-// whole decoded archive in memory, and archives are not small: a 1m month is
-// about 14 MB of candles and a 1s month is about 810 MB, so eight workers on 1s
-// data is already several gigabytes.
+// precisely so that a pool this size never re-handshakes. But the same number
+// also sizes the speculative allowance — how many decoded chunks the loader's
+// streams may hold ahead of their consumers — and archives are not small: a 1m
+// month is about 14 MB of candles and a 1s month is about 810 MB, so eight on
+// 1s data is already several gigabytes.
 //
 // Eight is therefore chosen for the common case (1m and coarser, where it costs
 // at most ~110 MB) and documented so that anyone fetching 1s data knows to turn
@@ -245,8 +246,13 @@ func WithCacheDir(dir string) Option {
 // running twenty requests uses the same budget as a single [Loader.Fetch], so
 // the setting means what it says regardless of how the work arrives.
 //
-// Turn it *down* for 1s data. Each worker holds one decoded archive, and a
-// month of 1s candles is around 810 MB, so the default of 8 is several
+// The same number sizes the speculative allowance: how many decoded chunks the
+// Loader's streams together may fetch ahead of their consumers, on top of the
+// one chunk each active stream is consuming or waiting for. See
+// [Loader.Stream].
+//
+// Turn it *down* for 1s data. Each of those chunks is one decoded archive, and
+// a month of 1s candles is around 810 MB, so the default of 8 is several
 // gigabytes at that interval. The default is chosen for 1m and coarser, where
 // it costs at most about 110 MB.
 func WithConcurrency(n int) Option {

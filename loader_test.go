@@ -3,12 +3,14 @@ package binancedata
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -613,9 +615,11 @@ func TestStreamYieldsTheSameCandlesAsFetch(t *testing.T) {
 // Two things are under test, and it is worth being clear which. The first is the
 // yield contract: a `break` makes yield return false, and a stream that ignored
 // that would keep pushing candles at a consumer that has left. The second is
-// that the shutdown completes at all — the producer goroutine, the workers
-// blocked mid-send and the errgroup are all torn down by the deferred cancel,
-// and a mistake there is a test that hangs rather than one that fails.
+// that the shutdown completes at all — the producer goroutine, the workers and
+// the errgroup are all torn down by the deferred cancel, and results nobody
+// took are drained, and a mistake there is a test that hangs rather than one
+// that fails. TestStreamShutdownReleasesEverything checks the same shutdown
+// slot by slot in a synctest bubble.
 //
 // What is deliberately *not* claimed is that an in-flight download stops. The
 // cache does not stop work it has already started, on purpose — see the note on
@@ -1866,24 +1870,27 @@ func TestSourceForCoversEveryKind(t *testing.T) {
 //
 // errgroup records only errors that a function passed to g.Go returned, so a
 // cancellation of the caller's context sets none by itself. With the producer
-// blocked acquiring a permit and every worker launched so far already finished,
-// Wait reported nil, the consumer stopped part-way through the range, and Fetch
-// returned a short result and no error — the silent truncation this package's
-// whole error contract exists to prevent.
+// blocked and every worker launched so far already finished, Wait reported nil,
+// the consumer stopped part-way through the range, and Fetch returned a short
+// result and no error — the silent truncation this package's whole error
+// contract exists to prevent.
 //
 // stream is driven directly rather than through Fetch, because the condition has
-// to be arranged rather than waited for: every permit taken *before* any worker
+// to be arranged rather than waited for: every permit taken *before* any work
 // starts. Reaching that through Fetch would mean racing the plan phase, which
-// now takes a permit of its own. In production the same state is ordinary — one
-// FetchAll request's producer sits in acquire for as long as its siblings hold
-// every permit.
+// takes a permit of its own. Since permits moved to source boundaries the
+// producer no longer waits for one — the chunk's worker does, inside the
+// cache — so this now also pins that a worker cancelled while waiting for a
+// permit reports the cancellation. The producer-blocked window itself is
+// pinned by the synctest scheduler tests, where the producer waits for a
+// speculative slot.
 func TestCancellationMidStreamIsReported(t *testing.T) {
 	t.Parallel()
 
 	f := &fakeBinance{days: archiveNames("BTCUSDT", Interval1h, aggDaily, utc(2024, 1, 15), 1)}
 	l := f.loader(t, utc(2026, 8, 20), WithConcurrency(1))
 
-	// Hold the only permit, so no worker can ever start.
+	// Hold the only permit, so no source read can ever start.
 	if err := l.sem.acquire(t.Context()); err != nil {
 		t.Fatalf("acquire: %v", err)
 	}
@@ -2652,33 +2659,53 @@ func TestAnArchiveThrottleLeavesTheRESTCooldownAlone(t *testing.T) {
 // TestLadderRecoversAnArchiveThatVanished is the runtime fallback, which routing
 // makes rare but cannot make impossible: the listing said the day was there and
 // the download 404'd anyway.
+//
+// It runs at concurrency one as well as at the default. The ladder holds no
+// permit of its own: the archive read takes the only permit and gives it back,
+// and the REST fallback then takes it again. A ladder that kept a parent
+// permit across its fallback would wait at concurrency one for a permit it
+// was itself holding.
 func TestLadderRecoversAnArchiveThatVanished(t *testing.T) {
 	t.Parallel()
 
-	f := &fakeBinance{
-		// Listed, so routing keeps it as a daily archive chunk...
-		days: archiveNames("BTCUSDT", Interval1h, aggDaily, utc(2024, 1, 16), 1),
-		rest: makeKlines(utc(2024, 1, 16), time.Hour, 24),
-	}
+	for _, concurrency := range []int{1, defaultConcurrency} {
+		t.Run("concurrency "+strconv.Itoa(concurrency), func(t *testing.T) {
+			t.Parallel()
 
-	// ...but no such fixture exists, so the archive server answers 404 — a
-	// bucket that pruned the object between the listing and the download.
-	l := f.loader(t, utc(2024, 1, 20))
+			f := &fakeBinance{
+				// Listed, so routing keeps it as a daily archive chunk...
+				days: archiveNames("BTCUSDT", Interval1h, aggDaily, utc(2024, 1, 16), 1),
+				rest: makeKlines(utc(2024, 1, 16), time.Hour, 24),
+			}
 
-	klines, err := l.Fetch(t.Context(), Request{
-		Symbol: "BTCUSDT", Interval: Interval1h, Market: MarketSpot,
-		Start: utc(2024, 1, 16), End: upTo(utc(2024, 1, 17)),
-	})
-	if err != nil {
-		t.Fatalf("Fetch: %v", err)
-	}
+			// ...but no such fixture exists, so the archive server answers
+			// 404 — a bucket that pruned the object between the listing and
+			// the download.
+			l := f.loader(t, utc(2024, 1, 20), WithConcurrency(concurrency))
 
-	if len(klines) != 24 {
-		t.Fatalf("got %d candles, want 24 recovered from the API", len(klines))
-	}
+			ctx, cancel := context.WithTimeout(t.Context(), nestedFailureBound)
+			defer cancel()
 
-	if f.restCalls.Load() == 0 {
-		t.Error("the fallback never reached the REST API")
+			klines, err := l.Fetch(ctx, Request{
+				Symbol: "BTCUSDT", Interval: Interval1h, Market: MarketSpot,
+				Start: utc(2024, 1, 16), End: upTo(utc(2024, 1, 17)),
+			})
+			if err != nil {
+				t.Fatalf("Fetch: %v", err)
+			}
+
+			if len(klines) != 24 {
+				t.Fatalf("got %d candles, want 24 recovered from the API", len(klines))
+			}
+
+			if f.restCalls.Load() == 0 {
+				t.Error("the fallback never reached the REST API")
+			}
+
+			if n := len(l.sem); n != 0 {
+				t.Errorf("%d permits still held after Fetch returned, want 0", n)
+			}
+		})
 	}
 }
 
@@ -2746,5 +2773,776 @@ func TestVerifyCacheSeesWhatFetchWrote(t *testing.T) {
 	if entries = verify(); len(entries) != 1 || !errors.Is(entries[0].Err, ErrChecksum) {
 		t.Fatalf("after truncation: %d entries, first error %v; want 1 wrapping ErrChecksum",
 			len(entries), entries[0].Err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Review finding 2: calling the Loader from inside a Stream loop
+// ---------------------------------------------------------------------------
+
+// nestedFailureBound is how long a nested call may take before the test calls
+// it a hang. It bounds failure and measures nothing: every call it guards is
+// served by a local server in milliseconds.
+const nestedFailureBound = 10 * time.Second
+
+// TestNestedCallsInsideAStreamLoop is review finding 2, the shape the review
+// described: a loop body that calls the same Loader again.
+//
+// Concurrency is one, which is the case with no slack at all. The outer
+// consumer is paused on its first candle until the second chunk has finished
+// work (progress reports Done 2), so the outer stream is holding a completed
+// result it has not consumed — the exact state in which the old pool kept that
+// worker's permit and starved every call made from the body. Each case then
+// makes one call on the same Loader, under a timeout that turns a hang into a
+// failure.
+func TestNestedCallsInsideAStreamLoop(t *testing.T) {
+	t.Parallel()
+
+	outerReq := Request{
+		Symbol: "BTCUSDT", Interval: Interval1h, Market: MarketSpot,
+		Start: utc(2024, 12, 31), End: upTo(utc(2025, 1, 2)),
+	}
+	innerReq := Request{
+		Symbol: "BTCUSDT", Interval: Interval1h, Market: MarketSpot,
+		Start: utc(2024, 1, 15), End: upTo(utc(2024, 1, 16)),
+	}
+
+	tests := []struct {
+		name string
+		call func(ctx context.Context, l *Loader) error
+	}{
+		{
+			name: "Fetch",
+			call: func(ctx context.Context, l *Loader) error {
+				got, err := l.Fetch(ctx, innerReq)
+				if err == nil && len(got) != 24 {
+					return errors.New("nested Fetch returned a short range")
+				}
+
+				return err
+			},
+		},
+		{
+			name: "Stream",
+			call: func(ctx context.Context, l *Loader) error {
+				got, err := collect(l.Stream(ctx, innerReq))
+				if err == nil && len(got) != 24 {
+					return errors.New("nested Stream yielded a short range")
+				}
+
+				return err
+			},
+		},
+		{
+			name: "Available",
+			call: func(ctx context.Context, l *Loader) error {
+				_, err := l.Available(ctx, AvailabilityQuery{
+					Symbol: "BTCUSDT", Interval: Interval1h, Market: MarketSpot,
+				})
+
+				return err
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var finished atomic.Int64
+
+			f := &fakeBinance{days: []string{
+				"BTCUSDT-1h-2024-01-15.zip",
+				"BTCUSDT-1h-2024-12-31.zip",
+				"BTCUSDT-1h-2025-01-01.zip",
+			}}
+			l := f.loader(t, utc(2026, 8, 20), WithConcurrency(1),
+				WithProgress(func(p Progress) {
+					if p.Err == nil {
+						finished.Add(1)
+					}
+				}))
+
+			n := 0
+
+			for _, err := range l.Stream(t.Context(), outerReq) {
+				if err != nil {
+					t.Fatalf("outer Stream: %v", err)
+				}
+
+				n++
+
+				if n != 1 {
+					continue
+				}
+
+				// Both outer chunks have done their work, so the second is a
+				// finished result waiting for this consumer.
+				waitFor(t, func() bool { return finished.Load() >= 2 })
+
+				ctx, cancel := context.WithTimeout(t.Context(), nestedFailureBound)
+				err := tt.call(ctx, l)
+
+				cancel()
+
+				if err != nil {
+					t.Fatalf("nested %s from inside the loop: %v", tt.name, err)
+				}
+			}
+
+			if n != 48 {
+				t.Errorf("outer Stream yielded %d candles, want 48", n)
+			}
+		})
+	}
+}
+
+// schedHarness drives Loader.streamWith with an in-memory chunk fetcher, so the
+// scheduler can run inside a testing/synctest bubble.
+//
+// That is what makes these tests deterministic rather than lucky. Inside a
+// bubble, synctest.Wait returns only once every goroutine in it is durably
+// blocked, so "the producer has done everything it can" is a point the test
+// can stand on rather than a sleep it hopes is long enough — and a schedule
+// that deadlocks is reported by synctest as a failure instead of hanging the
+// run. No httptest.Server is involved: a goroutine blocked on a real socket
+// never counts as durably blocked, which is why the network-path tests above
+// use local servers and timeouts instead.
+//
+// The fake models active work the way the real sources do: it takes a permit
+// from l.sem for the length of the "read" and gives it back before returning.
+type schedHarness struct {
+	l *Loader
+
+	mu sync.Mutex
+
+	// calls counts fetches per chunk key, so "scheduled exactly once" is a
+	// number the test can check.
+	calls map[string]int
+
+	// specAtStart is how many speculative slots were held when each chunk's
+	// fetch began. A chunk started on demand while the allowance was full
+	// shows the full count here, which it could not if it held a slot itself.
+	specAtStart map[string]int
+
+	// active and peakActive measure work in progress, independently of the
+	// speculative allowance: a chunk can hold a slot without doing any work.
+	active, peakActive int
+
+	// peakSpec is the most speculative slots ever held at a fetch boundary.
+	peakSpec int
+
+	// gates, when a chunk has one, hold that chunk's fetch open until the
+	// channel is closed or the context ends.
+	gates map[string]chan struct{}
+
+	// fail, when a chunk is named in it, makes that chunk's fetch fail.
+	fail map[string]error
+}
+
+func newSchedHarness(concurrency int) *schedHarness {
+	return &schedHarness{
+		l: &Loader{
+			sem:    newSemaphore(concurrency),
+			spec:   newSemaphore(concurrency),
+			logger: slog.New(slog.DiscardHandler),
+		},
+		calls:       map[string]int{},
+		specAtStart: map[string]int{},
+		gates:       map[string]chan struct{}{},
+		fail:        map[string]error{},
+	}
+}
+
+// schedBase is the instant every harness stream starts at. Its value does not
+// matter; that it is the same everywhere does.
+var schedBase = utc(2024, 1, 15)
+
+// schedKey names chunk i of the stream for symbol.
+func schedKey(symbol string, i int) string {
+	return symbol + "#" + strconv.Itoa(i)
+}
+
+// schedStream is a request for n one-hour chunks, and the chunks themselves.
+// Each fake chunk holds a single candle opening at its start, so a stream of n
+// chunks yields exactly n candles if nothing is lost or duplicated.
+func schedStream(symbol string, n int) (Request, []plan.Chunk) {
+	req := Request{
+		Symbol: symbol, Interval: Interval1h, Market: MarketSpot,
+		Start: schedBase, End: schedBase.Add(time.Duration(n)*time.Hour - 1),
+	}
+
+	chunks := make([]plan.Chunk, n)
+	for i := range chunks {
+		start := schedBase.Add(time.Duration(i) * time.Hour)
+		chunks[i] = plan.Chunk{Kind: plan.KindDailyArchive, Start: start, End: start.Add(time.Hour)}
+	}
+
+	return req, chunks
+}
+
+func (h *schedHarness) fetch(ctx context.Context, req Request, c plan.Chunk, _ time.Time) ([]Kline, error) {
+	key := schedKey(req.Symbol, int(c.Start.Sub(schedBase)/time.Hour))
+
+	h.mu.Lock()
+	h.calls[key]++
+	h.specAtStart[key] = len(h.l.spec)
+	h.peakSpec = max(h.peakSpec, len(h.l.spec))
+	gate, fail := h.gates[key], h.fail[key]
+	h.mu.Unlock()
+
+	release, err := h.l.sem.hold(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	h.mu.Lock()
+	h.active++
+	h.peakActive = max(h.peakActive, h.active)
+	h.mu.Unlock()
+
+	defer func() {
+		h.mu.Lock()
+		h.active--
+		h.mu.Unlock()
+	}()
+
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	if fail != nil {
+		return nil, fail
+	}
+
+	return []Kline{{OpenTime: c.Start}}, nil
+}
+
+// launched reports which chunks of symbol's stream have been fetched, in
+// chunk order.
+func (h *schedHarness) launched(symbol string, n int) []bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	out := make([]bool, n)
+	for i := range out {
+		out[i] = h.calls[schedKey(symbol, i)] > 0
+	}
+
+	return out
+}
+
+// pausedStream runs a stream in its own goroutine whose loop blocks on its
+// first candle until resume is closed. The returned channel reports how many
+// candles it yielded and the error it ended with.
+type streamOutcome struct {
+	n   int
+	err error
+}
+
+func (h *schedHarness) pausedStream(
+	ctx context.Context, symbol string, chunks int, resume <-chan struct{},
+) <-chan streamOutcome {
+	req, cs := schedStream(symbol, chunks)
+	done := make(chan streamOutcome, 1)
+
+	go func() {
+		var o streamOutcome
+
+		h.l.streamWith(ctx, req, cs, schedBase, h.fetch, func(_ Kline, err error) bool {
+			if err != nil {
+				o.err = err
+
+				return false
+			}
+
+			o.n++
+			if o.n == 1 {
+				<-resume
+			}
+
+			return true
+		})
+
+		done <- o
+	}()
+
+	return done
+}
+
+// assertIdle checks that a finished stream left nothing behind: no permit, no
+// speculative slot, no work in progress.
+func (h *schedHarness) assertIdle(t *testing.T) {
+	t.Helper()
+
+	if n := len(h.l.sem); n != 0 {
+		t.Errorf("%d permits still held after the stream returned, want 0", n)
+	}
+
+	if n := len(h.l.spec); n != 0 {
+		t.Errorf("%d speculative slots still held after the stream returned, want 0", n)
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if h.active != 0 {
+		t.Errorf("%d fetches still running after the stream returned, want 0", h.active)
+	}
+}
+
+// TestSpeculativeWaitTurnsIntoDemand is the scheduler half of review finding
+// 2, with nothing in it but the scheduler.
+//
+// Concurrency two, so the speculative allowance is two. Streams A and B each
+// pause on their first candle with their second chunk fetched ahead and
+// retained — one slot each, which exhausts the allowance between them. B's
+// producer is then parked waiting for a slot for its third chunk.
+//
+// From inside that state a third stream C runs to completion: every chunk it
+// gets, it gets on demand, because there is no slot to be had. Then B resumes
+// and consumes its retained chunk, and its third chunk — which spent the whole
+// test waiting for a slot — is started by demand instead.
+func TestSpeculativeWaitTurnsIntoDemand(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		h := newSchedHarness(2)
+
+		resumeA, resumeB := make(chan struct{}), make(chan struct{})
+
+		doneA := h.pausedStream(t.Context(), "A", 2, resumeA)
+		synctest.Wait()
+
+		doneB := h.pausedStream(t.Context(), "B", 3, resumeB)
+		synctest.Wait()
+
+		if n := len(h.l.spec); n != 2 {
+			t.Fatalf("A and B retain %d speculative chunks, want 2 (the whole allowance)", n)
+		}
+
+		if n := len(h.l.sem); n != 0 {
+			t.Fatalf("%d permits held while every finished chunk waits for its loop, want 0", n)
+		}
+
+		if got, want := h.launched("B", 3), []bool{true, true, false}; !slices.Equal(got, want) {
+			t.Fatalf("B launched %v, want %v: the third chunk must wait for a slot or for demand", got, want)
+		}
+
+		// C, with the allowance exhausted. Run here, on the test goroutine,
+		// which is as nested as a call gets: A and B are both mid-loop.
+		reqC, chunksC := schedStream("C", 3)
+
+		gotC, errC := collect(func(yield func(Kline, error) bool) {
+			h.l.streamWith(t.Context(), reqC, chunksC, schedBase, h.fetch, yield)
+		})
+		if errC != nil {
+			t.Fatalf("stream C with the allowance exhausted: %v", errC)
+		}
+
+		if len(gotC) != 3 {
+			t.Fatalf("stream C yielded %d candles, want 3", len(gotC))
+		}
+
+		for i := range 3 {
+			// Started with both slots held by A and B — so C held none.
+			if n := h.specAtStart[schedKey("C", i)]; n != 2 {
+				t.Errorf("C chunk %d started with %d slots held, want 2 (started on demand)", i, n)
+			}
+		}
+
+		close(resumeB)
+
+		if o := <-doneB; o.err != nil || o.n != 3 {
+			t.Fatalf("stream B: %d candles, error %v; want 3 and nil", o.n, o.err)
+		}
+
+		// B's third chunk was demanded while A still held one slot and B's own
+		// retained chunk had just given its slot back — so either way it never
+		// waited for the loop that was waiting for it.
+		close(resumeA)
+
+		if o := <-doneA; o.err != nil || o.n != 2 {
+			t.Fatalf("stream A: %d candles, error %v; want 2 and nil", o.n, o.err)
+		}
+
+		for key, n := range h.calls {
+			if n != 1 {
+				t.Errorf("chunk %s fetched %d times, want exactly once", key, n)
+			}
+		}
+
+		if h.peakActive > 2 {
+			t.Errorf("%d fetches ran at once against a limit of 2", h.peakActive)
+		}
+
+		if h.peakSpec > 2 {
+			t.Errorf("%d speculative slots held at once against an allowance of 2", h.peakSpec)
+		}
+
+		h.assertIdle(t)
+	})
+}
+
+// TestDemandWaitsForNoSlot pins the transition itself at concurrency one: A
+// holds the only slot, B's producer is parked waiting for it on B's second
+// chunk, and B's loop demanding that chunk must start it with the slot still
+// held by A.
+func TestDemandWaitsForNoSlot(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		h := newSchedHarness(1)
+
+		resumeA := make(chan struct{})
+
+		doneA := h.pausedStream(t.Context(), "A", 2, resumeA)
+		synctest.Wait()
+
+		if n := len(h.l.spec); n != 1 {
+			t.Fatalf("A retains %d speculative chunks, want 1", n)
+		}
+
+		// B never pauses, so its second chunk is demanded as soon as the first
+		// is consumed — while A still holds the only slot.
+		resumeB := make(chan struct{})
+		close(resumeB)
+
+		if o := <-h.pausedStream(t.Context(), "B", 2, resumeB); o.err != nil || o.n != 2 {
+			t.Fatalf("stream B: %d candles, error %v; want 2 and nil", o.n, o.err)
+		}
+
+		if n := h.specAtStart[schedKey("B", 1)]; n != 1 {
+			t.Errorf("B's second chunk started with %d slots held, want 1 (A's): it should need none", n)
+		}
+
+		// B's first chunk was demanded before B's producer existed, so it
+		// never touched the allowance either.
+		if n := h.specAtStart[schedKey("B", 0)]; n != 1 {
+			t.Errorf("B's first chunk started with %d slots held, want 1 (A's)", n)
+		}
+
+		close(resumeA)
+
+		if o := <-doneA; o.err != nil || o.n != 2 {
+			t.Fatalf("stream A: %d candles, error %v; want 2 and nil", o.n, o.err)
+		}
+
+		h.assertIdle(t)
+	})
+}
+
+// TestStreamSchedulesInChunkOrder checks that the chunks a stream has started
+// are always a prefix of its plan: nothing later is started while something
+// earlier is not.
+func TestStreamSchedulesInChunkOrder(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		const chunks = 5
+
+		h := newSchedHarness(2)
+
+		for i := range chunks {
+			h.gates[schedKey("A", i)] = make(chan struct{})
+		}
+
+		req, cs := schedStream("A", chunks)
+		done := make(chan streamOutcome, 1)
+
+		go func() {
+			got, err := collect(func(yield func(Kline, error) bool) {
+				h.l.streamWith(t.Context(), req, cs, schedBase, h.fetch, yield)
+			})
+			done <- streamOutcome{n: len(got), err: err}
+		}()
+
+		for i := range chunks {
+			synctest.Wait()
+
+			launched := h.launched("A", chunks)
+			for j := 1; j < chunks; j++ {
+				if launched[j] && !launched[j-1] {
+					t.Fatalf("step %d: chunk %d started before chunk %d (%v)", i, j, j-1, launched)
+				}
+			}
+
+			close(h.gates[schedKey("A", i)])
+		}
+
+		if o := <-done; o.err != nil || o.n != chunks {
+			t.Fatalf("stream: %d candles, error %v; want %d and nil", o.n, o.err, chunks)
+		}
+
+		h.assertIdle(t)
+	})
+}
+
+// TestStreamShutdownReleasesEverything covers each way a stream can end early
+// — a break, a cancellation while a chunk is being worked, a cancellation
+// while finished chunks wait to be handed over, and a worker that fails — and
+// checks that every permit and every speculative slot comes back, exactly
+// once, before the iterator returns.
+//
+// Exactly once is checked by the counts reaching zero and not going below it:
+// a slot given back twice would let the semaphore's channel be drained by a
+// receive that blocks forever, which synctest reports as a deadlock.
+func TestStreamShutdownReleasesEverything(t *testing.T) {
+	t.Parallel()
+
+	errBoom := errors.New("boom")
+
+	tests := []struct {
+		name string
+		run  func(t *testing.T, h *schedHarness) streamOutcome
+		// wantErr is nil for an ending that is not an error.
+		wantErr error
+	}{
+		{
+			name: "break after the first candle",
+			run: func(t *testing.T, h *schedHarness) streamOutcome {
+				req, cs := schedStream("A", 5)
+
+				var o streamOutcome
+
+				for _, err := range iterSeq(h, t.Context(), req, cs) {
+					if err != nil {
+						o.err = err
+
+						break
+					}
+
+					o.n++
+
+					// Let the producer fill the allowance before breaking, so
+					// there are retained results to throw away.
+					synctest.Wait()
+
+					break
+				}
+
+				return o
+			},
+		},
+		{
+			name: "cancelled during active work",
+			run: func(t *testing.T, h *schedHarness) streamOutcome {
+				h.gates[schedKey("A", 0)] = make(chan struct{}) // never opened
+
+				ctx, cancel := context.WithCancel(t.Context())
+				req, cs := schedStream("A", 3)
+				done := make(chan streamOutcome, 1)
+
+				go func() {
+					got, err := collect(iterSeq(h, ctx, req, cs))
+					done <- streamOutcome{n: len(got), err: err}
+				}()
+
+				synctest.Wait()
+
+				if n := len(h.l.sem); n == 0 {
+					t.Error("no permit held while chunk 0 is being worked")
+				}
+
+				cancel()
+
+				return <-done
+			},
+			wantErr: context.Canceled,
+		},
+		{
+			name: "cancelled during handoff",
+			run: func(t *testing.T, h *schedHarness) streamOutcome {
+				ctx, cancel := context.WithCancel(t.Context())
+				resume := make(chan struct{})
+
+				done := h.pausedStream(ctx, "A", 3, resume)
+				synctest.Wait()
+
+				// Chunk 1 is finished and retained, waiting to be handed to a
+				// loop that is paused on chunk 0.
+				if n := len(h.l.spec); n != 1 {
+					t.Errorf("%d speculative chunks retained before the cancel, want 1", n)
+				}
+
+				cancel()
+				synctest.Wait()
+				close(resume)
+
+				return <-done
+			},
+			wantErr: context.Canceled,
+		},
+		{
+			name: "a speculative worker fails",
+			run: func(t *testing.T, h *schedHarness) streamOutcome {
+				h.fail[schedKey("A", 1)] = errBoom
+
+				resume := make(chan struct{})
+				done := h.pausedStream(t.Context(), "A", 3, resume)
+
+				synctest.Wait()
+				close(resume)
+
+				return <-done
+			},
+			wantErr: errBoom,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				h := newSchedHarness(1)
+
+				o := tt.run(t, h)
+
+				if tt.wantErr == nil && o.err != nil {
+					t.Fatalf("stream ended with %v, want no error", o.err)
+				}
+
+				if tt.wantErr != nil && !errors.Is(o.err, tt.wantErr) {
+					t.Fatalf("stream ended with %v after %d candles, want %v", o.err, o.n, tt.wantErr)
+				}
+
+				h.assertIdle(t)
+
+				// Nothing may still be running once the iterator has returned:
+				// the stream joins its workers before it does.
+				synctest.Wait()
+			})
+		})
+	}
+}
+
+// iterSeq wraps streamWith as an iterator over the harness's fetcher.
+func iterSeq(h *schedHarness, ctx context.Context, req Request, cs []plan.Chunk) func(func(Kline, error) bool) {
+	return func(yield func(Kline, error) bool) {
+		h.l.streamWith(ctx, req, cs, schedBase, h.fetch, yield)
+	}
+}
+
+// TestSameKeyJoinersHoldNoPermit is correctness requirement 5 at concurrency
+// one, which the old pool could not satisfy at all: the first caller's chunk
+// held the only permit while it downloaded, so a second caller for the same
+// archive could not even reach the cache to join it.
+//
+// Now the second caller registers on the singleflight while the leader's
+// download is still held open in the server, holding no permit of its own; it
+// can walk away without touching the leader's; and the leader finishes and
+// gives its permit back.
+//
+// Both callers enter at the execute phase, with their chunk already planned.
+// The plan phase takes a permit of its own — listing is I/O and stays inside
+// the limit — so at concurrency one a second Fetch would wait there for the
+// leader's download however the cache behaved, and the test would measure
+// the plan phase rather than registration.
+func TestSameKeyJoinersHoldNoPermit(t *testing.T) {
+	t.Parallel()
+
+	var (
+		zipRequested = make(chan struct{})
+		release      = make(chan struct{})
+		once         sync.Once
+		registered   atomic.Int64
+	)
+
+	f := &fakeBinance{days: archiveNames("BTCUSDT", Interval1h, aggDaily, utc(2024, 1, 15), 1)}
+	f.mutate = func(name string, body []byte) ([]byte, int) {
+		if strings.HasSuffix(name, ".zip") {
+			once.Do(func() { close(zipRequested) })
+
+			// Bounded, because t.Fatal cannot be called from a server
+			// goroutine: on timeout the request proceeds and the assertions
+			// below report what went wrong.
+			select {
+			case <-release:
+			case <-time.After(nestedFailureBound):
+			}
+		}
+
+		return body, http.StatusOK
+	}
+
+	l := f.loader(t, utc(2026, 8, 20), WithConcurrency(1))
+	l.cache.testHookRegistered = func(string) { registered.Add(1) }
+
+	req := Request{
+		Symbol: "BTCUSDT", Interval: Interval1h, Market: MarketSpot,
+		Start: utc(2024, 1, 15), End: upTo(utc(2024, 1, 16)),
+	}
+
+	chunks := []plan.Chunk{{Kind: plan.KindDailyArchive, Start: req.Start, End: utc(2024, 1, 16)}}
+
+	type result struct {
+		klines []Kline
+		err    error
+	}
+
+	execute := func(ctx context.Context) result {
+		k, err := collect(func(yield func(Kline, error) bool) {
+			l.stream(ctx, req, chunks, utc(2026, 8, 20), yield)
+		})
+
+		return result{k, err}
+	}
+
+	leader := make(chan result, 1)
+
+	go func() { leader <- execute(t.Context()) }()
+
+	select {
+	case <-zipRequested:
+	case <-time.After(nestedFailureBound):
+		t.Fatal("the leader never reached the archive download")
+	}
+
+	joinCtx, cancelJoin := context.WithCancel(t.Context())
+	joiner := make(chan result, 1)
+
+	go func() { joiner <- execute(joinCtx) }()
+
+	// The joiner registers while the leader's load holds the only permit.
+	waitFor(t, func() bool { return registered.Load() >= 2 })
+
+	if n := len(l.sem); n != 1 {
+		t.Fatalf("%d permits held with one download in flight and one joiner, want 1", n)
+	}
+
+	cancelJoin()
+
+	if r := <-joiner; !errors.Is(r.err, context.Canceled) {
+		t.Fatalf("the cancelled joiner returned %v, want context.Canceled", r.err)
+	}
+
+	// Walking away gave back nothing, because the joiner held nothing.
+	if n := len(l.sem); n != 1 {
+		t.Fatalf("%d permits held after the joiner left, want the leader's 1", n)
+	}
+
+	close(release)
+
+	r := <-leader
+	if r.err != nil {
+		t.Fatalf("leader: %v", r.err)
+	}
+
+	if len(r.klines) != 24 {
+		t.Fatalf("leader got %d candles, want 24", len(r.klines))
+	}
+
+	if n := len(l.sem); n != 0 {
+		t.Errorf("%d permits held after everything returned, want 0", n)
+	}
+
+	if n := f.archiveCalls.Load(); n != 2 {
+		t.Errorf("made %d archive requests, want 2 (one sidecar, one zip)", n)
 	}
 }

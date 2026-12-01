@@ -143,13 +143,18 @@ no error — into a loud one.
 
 **Execute** — one bounded worker pool over a flat list of chunks, limited by a
 semaphore held on the `Loader` so the budget spans calls rather than one
-`errgroup`. `singleflight` collapses duplicate chunks across overlapping
-requests. Context cancellation reaches every goroutine.
+`errgroup`. The semaphore bounds *active work* — each source a chunk reads —
+and a second Loader-wide budget, the speculative allowance, bounds how many
+finished chunks may wait ahead of their consumers. `singleflight` collapses
+duplicate chunks across overlapping requests. Context cancellation reaches
+every goroutine.
 
 The flatness is the point. Nested limits — one for months, another for the days
 inside a month — deadlock or starve as soon as an outer unit holds a permit
 while merely *waiting* on its constituent inner units: a task occupying a slot
-while doing nothing. One queue of uniform work units cannot have that problem.
+while doing nothing. One queue of uniform work units cannot have that problem,
+provided nothing holds a permit while it waits — which is why a finished chunk
+gives its permit back before it waits for its consumer.
 
 **Reduce** — chunks arrive already sorted, and in order, so there is no separate
 merge pass: trimming to the requested range and dropping anything that does not
@@ -742,20 +747,57 @@ symbol and interval list the bucket twice, because the index is built per call.
 Memoising it would mean caching "this month does not exist yet", which is how a
 process decides at 00:05 that today has no data and believes it until restarted.
 
-**The pool is flat, and permits are taken in chunk order.** One queue of uniform
-work units, one limit, and nothing acquires a permit while holding one — a chunk
-that turns out to be missing is expanded and fetched *inside* the permit it
-already has, sequentially. That is slower in the rare case and incapable of the
-nested-semaphore deadlock in every case.
+**The pool is flat, and a permit is held only while a source is read.** One
+queue of uniform work units, one limit, and nothing acquires a permit while
+holding one or keeps one while waiting on anybody else. The permit is taken at a
+*source* boundary — one archive load, one REST range — and given back the moment
+that source answers. A chunk that turns out to be missing is expanded and its
+substitutes fetched one after another, each under a permit of its own and none
+under a parent's: the ladder itself holds nothing. That is slower in the rare
+case and incapable of the nested-semaphore deadlock in every case.
 
-The ordering is the part that is easy to miss. `Stream` gives each chunk an
-unbuffered channel and consumes them in order, so a worker holds its permit until
-its candles have been taken — which is the backpressure that bounds memory to the
-concurrency limit rather than to the length of the range. That arrangement
-deadlocks if a later chunk can take the last permit while an earlier one is still
-waiting for one, so permits are acquired by a producer goroutine in chunk order,
-before each worker is launched. The chunk the consumer is waiting for is
-therefore always already running.
+**Active work and retained results are two budgets.** An earlier version used
+the permit for both: `Stream` gave each chunk an unbuffered channel, so a worker
+held its permit until its candles had been taken, which bounded memory to the
+concurrency limit. It also meant that while a `Stream` loop body ran, finished
+chunks of that stream could hold every permit — and a `Fetch`, `Stream` or
+`Available` called from the body waited forever for one (review finding 2,
+December 2026). Now:
+
+- *Active work* — planning, `Available`, and each source read — holds a permit
+  from the Loader's semaphore, `WithConcurrency` of them.
+- *Speculative results* — chunks fetched ahead of what a loop has asked for —
+  hold a slot of the speculative allowance, also Loader-wide and also the
+  `WithConcurrency` setting. A stream's producer takes the slot before it starts
+  the chunk; the slot travels with the result and is given back exactly once:
+  when the loop takes it, when the work fails, or when shutdown drains a result
+  nobody took. A finished worker hands its result to a one-slot channel and
+  exits, holding no permit.
+- *Demand* — the chunk a loop is waiting for — needs no slot. The producer walks
+  the chunks in order and, for each, starts it on whichever comes first: a free
+  slot, or the loop demanding it. Demand wins a tie, and because the producer is
+  the only goroutine deciding, a chunk is scheduled once.
+
+So memory is bounded by one chunk per active iterator — the one its loop holds
+or waits for — plus the shared speculative allowance, and a loop body may call
+the same Loader: the inner call's chunks start on demand even when every slot is
+held by results the outer loop has not reached, and the permits they need are
+held only by work that finishes on its own. The guarantee covers the loop body;
+a `WithProgress` callback is serialised and must not wait on another call to the
+Loader. `Fetch` and `FetchAll` keep their results by design — the result is the
+returned slice or map — so they hold whatever they have assembled until they
+return.
+
+The permit's position relative to `singleflight` matters for archives. A caller
+registers or joins the archive's key first, and the permit is taken *inside* the
+one shared load, for that load's lifetime. A joiner holds no permit, and one that
+walks away cannot release a permit that belongs to somebody else's load. A REST
+range takes its permit in the loader, and holds it across the paginated read —
+including a REST cooldown admission wait, which is bounded by
+`vision.MaxCooldownWait` (60 s) and cancellable. Under saturation that wait can
+keep archive chunks from starting until the cooldown ends; it is not a hang, and
+it is no worse than the earlier arrangement, where the whole chunk ran inside
+the permit.
 
 It is a semaphore on the `Loader` rather than `errgroup.SetLimit` for one reason:
 `SetLimit` bounds a single group, and the limit has to span calls. `FetchAll`
@@ -767,8 +809,9 @@ worded as "registration happens before the limit is acquired", which describes
 the shape of the bug it came from: the ported implementation checked, then took a
 permit, then registered, so a saturated pool let several tasks through the gap.
 Here the check, the registration and the work are all inside `singleflight`,
-which holds its own lock across them — so nothing can come between them and the
-permit's position does not matter. `TestConcurrentRequestsFetchAnArchiveOnce`
+which holds its own lock across them — so nothing can come between them, and the
+permit is taken inside the shared load, after registration, so a full pool
+cannot keep a second caller from joining. `TestConcurrentRequestsFetchAnArchiveOnce`
 saturates the pool deliberately, holding the first archive request open in the
 server until all eight callers have queued behind it, because a test that merely
 starts eight goroutines passes just as happily when the deduplication is missing.

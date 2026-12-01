@@ -20,10 +20,20 @@ package binancedata
 // replaces nested two semaphores — a month held a permit while merely *waiting*
 // on the days it had been split into — which is a task occupying a slot while
 // doing nothing, and deadlocks or starves as soon as the outer units outnumber
-// the limit. Nothing here acquires a permit while holding one: a chunk that
-// turns out to be missing is expanded and fetched inside the permit it already
-// has, sequentially. That is slower in the rare case and incapable of the
-// failure in every case.
+// the limit. Nothing here acquires a permit while holding one, and nothing holds
+// one while waiting on anybody else: a permit is taken at a *source* boundary —
+// one archive load, one REST range — and given back the moment that source
+// answers. A chunk that turns out to be missing is expanded and its substitutes
+// fetched one after another, each under a permit of its own and none under a
+// parent's.
+//
+// # Two budgets, not one
+//
+// A permit bounds *work*: how many sources are being read at once. What it no
+// longer bounds is *memory* — a finished chunk waiting for its consumer holds
+// no permit, because a permit held by a result nobody has read yet is exactly
+// what made a Loader call from inside a [Loader.Stream] loop hang. Memory has a
+// budget of its own, the speculative allowance; see [Loader.stream].
 //
 // # Why substitution is rare enough for that to be fine
 //
@@ -111,7 +121,17 @@ type Loader struct {
 	// bounds a single group, and the whole point is that the bound spans
 	// calls. See [Loader.stream] for the ordering property that replaces the
 	// one SetLimit would have given.
+	//
+	// It bounds active work only: the plan phase, Available, and each source a
+	// chunk reads from. It is never held by a result waiting to be consumed.
 	sem semaphore
+
+	// spec is the speculative allowance: how many chunks every stream on this
+	// Loader together may fetch *ahead* of what their consumers have asked for.
+	// It is what bounds memory now that sem does not — see [Loader.stream]. It
+	// is the same size as sem, so the default memory bound is what it was when
+	// one semaphore did both jobs.
+	spec semaphore
 
 	// gate pauses every worker at once when the bucket says to slow down.
 	// The REST endpoint's equivalent is the cooldown inside rest.api, which
@@ -182,6 +202,14 @@ func NewLoader(opts ...Option) (*Loader, error) {
 		return nil, err
 	}
 
+	sem := newSemaphore(cfg.concurrency)
+
+	// The cache takes a permit inside its singleflight call, not before it —
+	// see the note on cache.limit for why that order is the one that keeps
+	// requirement 5 and cannot deadlock. A method value: sem.hold bound to this
+	// sem, passed around as an ordinary func.
+	c.limit = sem.hold
+
 	return &Loader{
 		cache:  c,
 		lister: vision.NewLister(cfg.listBaseURL, cfg.client, cfg.policy),
@@ -205,7 +233,8 @@ func NewLoader(opts ...Option) (*Loader, error) {
 			// helps explain.
 			logger: cfg.logger,
 		},
-		sem:      newSemaphore(cfg.concurrency),
+		sem:      sem,
+		spec:     newSemaphore(cfg.concurrency),
 		minPause: cfg.minPause,
 		maxPause: cfg.maxPause,
 		now:      cfg.now,
@@ -269,9 +298,16 @@ func NewLoader(opts ...Option) (*Loader, error) {
 //
 // # Memory
 //
-// The whole range is held at once. A [Kline] is 312 bytes, so five years of 1m
-// candles is roughly 820 MB. Use [Loader.Stream] to consume a large range
-// without materialising it.
+// The whole range is held at once, and that is intentional: the result is the
+// slice returned, so it cannot be smaller than the range. A [Kline] is 312
+// bytes, so five years of 1m candles is roughly 820 MB. Use [Loader.Stream] to
+// consume a large range without materialising it.
+//
+// # Calling the Loader again
+//
+// Fetch is a loop over [Loader.Stream], so it may be called from inside
+// another Stream's loop on the same Loader — see "Calling the Loader from the
+// loop" there.
 func (l *Loader) Fetch(ctx context.Context, req Request) ([]Kline, error) {
 	// A capacity hint, not a promise. Ranges are routinely shorter than their
 	// span — a pair listed mid-range, a market that halted — so this is the
@@ -312,6 +348,13 @@ func (l *Loader) Fetch(ctx context.Context, req Request) ([]Kline, error) {
 // A failure cancels the remaining requests and FetchAll returns a nil map with
 // that error. Returning a half-filled map alongside an error would make every
 // caller check two things, and the useful ones would check one.
+//
+// # Memory
+//
+// Every request's whole range is held at once, deliberately — the map is the
+// result. Each request streams its chunks under the Loader's budgets while it
+// is being assembled, but what has been assembled is kept until FetchAll
+// returns it. See [Loader.Fetch].
 func (l *Loader) FetchAll(ctx context.Context, reqs []Request) (map[Request][]Kline, error) {
 	out := make(map[Request][]Kline, len(reqs))
 
@@ -323,10 +366,10 @@ func (l *Loader) FetchAll(ctx context.Context, reqs []Request) (map[Request][]Kl
 
 	// No SetLimit on this group. The limit that matters is the Loader's
 	// semaphore, which every request takes a permit from for its plan phase
-	// and again for each chunk; limiting here as well would be the nested-limit
-	// arrangement this package exists without. What this costs is one goroutine
-	// per request, most of them blocked on that semaphore, at a few kilobytes
-	// of stack each.
+	// and again for each source a chunk reads; limiting here as well would be
+	// the nested-limit arrangement this package exists without. What this
+	// costs is one goroutine per request, most of them blocked on that
+	// semaphore, at a few kilobytes of stack each.
 	//
 	// Two requests for the same symbol and interval still list the bucket
 	// twice: the index is built per call and not memoised on the Loader. That
@@ -377,15 +420,31 @@ func (l *Loader) FetchAll(ctx context.Context, reqs []Request) (map[Request][]Kl
 //
 // # What it costs and what it saves
 //
-// Chunks are fetched concurrently and yielded in order, and a worker holds its
-// permit until its candles have been consumed. So the memory in flight is
-// bounded by the concurrency limit rather than by the length of the range: five
-// years of 1m candles streams in about 110 MB instead of 820 MB.
+// Chunks are fetched concurrently and yielded in order. Memory is bounded by
+// chunk count rather than by the length of the range: at most one chunk per
+// active iterator — the one being yielded, or the one its loop is waiting for —
+// plus a speculative allowance, shared by every stream on the Loader, for
+// chunks fetched ahead of the loop. The allowance is the [WithConcurrency]
+// setting, so with the default five years of 1m candles streams in about
+// 110 MB instead of 820 MB.
 //
 // The floor is one chunk, and a chunk is a whole archive. A month of 1s candles
 // decodes to roughly 810 MB whatever this function does, because the cache's
 // unit is a file. Streaming bounds how many of those exist at once; it does not
 // make one of them smaller.
+//
+// # Calling the Loader from the loop
+//
+// The loop body may call this Loader again — [Loader.Fetch], another Stream,
+// [Loader.Available] — and the call makes progress. A chunk that is fetched and
+// waiting for this loop holds none of the concurrency limit, and the chunk any
+// stream's loop is waiting for is fetched on demand even when the speculative
+// allowance is used up. What the body pauses is only this stream's
+// read-ahead.
+//
+// That covers the body of the loop. A [WithProgress] callback is a different
+// place: calls into it are serialised, so it must not wait on another call to
+// the same Loader, which may need to report progress of its own.
 //
 // # Errors
 //
@@ -619,19 +678,79 @@ func sourceFor(k plan.Kind) Source {
 
 // stream is the execute and reduce phases.
 //
-// # The shape, and the deadlock it avoids
+// It is [Loader.streamWith] with the real chunk fetcher, [Loader.work]. The
+// split exists so that the scheduler — which is where every interesting
+// property of this phase lives — can be driven in a test with a fake fetcher
+// inside a testing/synctest bubble, where a deadlock is a reported failure
+// rather than a hung test.
+func (l *Loader) stream(
+	ctx context.Context, req Request, chunks []plan.Chunk, now time.Time, yield func(Kline, error) bool,
+) {
+	l.streamWith(ctx, req, chunks, now, l.work, yield)
+}
+
+// chunkFetcher is the shape of [Loader.work]: fetch one planned chunk.
 //
-// Each chunk gets an unbuffered channel of its own, and the consumer reads them
-// in order. A worker therefore blocks in its send until its candles have been
-// taken, holding its permit for that whole time — which is the backpressure
-// that bounds memory, and is deliberate rather than accidental.
+// Naming a function type is the Go way to say "anything with this signature".
+// A method value such as l.work satisfies it with no adapter, and so does a
+// closure written in a test.
+type chunkFetcher func(ctx context.Context, req Request, c plan.Chunk, now time.Time) ([]Kline, error)
+
+// fetched is one chunk's candles on their way from a worker to the loop.
 //
-// That arrangement deadlocks under one condition: if a later chunk could take
-// the last permit while an earlier one is still waiting for one, the consumer
-// would wait forever for a chunk that can never start. Permits are therefore
-// acquired *in chunk order*, by the producer goroutine below, before each
-// worker is launched. Chunk 0's permit is taken before chunk 1's, so the chunk
-// the consumer is waiting for is always already running.
+// speculative records whether the chunk was fetched ahead of demand, in which
+// case it carries one slot of the Loader's speculative allowance with it, and
+// whoever takes the value from the channel is the one who must give the slot
+// back. Ownership travelling *with the value* is what makes "released exactly
+// once" checkable by reading: there is one value, so there is one owner.
+type fetched struct {
+	klines      []Kline
+	speculative bool
+}
+
+// streamWith runs chunks through fetch and yields their candles in order.
+//
+// # Who holds what
+//
+// Three kinds of chunk exist while a stream runs, and the design is which
+// budget each one draws on.
+//
+//   - A chunk being *worked* — a source being read — holds a permit from
+//     l.sem for exactly as long as the source takes. The permit is taken
+//     inside [Loader.source] and the cache, never here, and a worker that has
+//     finished holds none.
+//   - A chunk fetched *ahead* of the loop holds a slot of l.spec, the
+//     speculative allowance shared by every stream on the Loader. The producer
+//     takes the slot before the work starts; the slot then travels with the
+//     result, and is given back exactly once — by the loop when it takes the
+//     result, by the worker if the work fails, or by the shutdown below if the
+//     result is thrown away.
+//   - The chunk the loop is *waiting for* — its demand — needs no slot.
+//
+// The third rule is what lets the loop body call the Loader again. By the time
+// a body runs, every slot of the allowance may be held by finished results its
+// own loop has not reached yet. If the inner call's first chunk needed a slot,
+// it would wait for a loop that is waiting for it. Demand needs only a permit,
+// and a permit is only ever held by work that finishes on its own.
+//
+// So the memory bound is: per active iterator, the one chunk its loop holds or
+// waits for; across the Loader, the speculative allowance on top.
+//
+// # The producer
+//
+// One goroutine walks the chunks in order and, for each, waits for whichever
+// comes first: a speculative slot, or the loop demanding that very chunk. It
+// is the only goroutine that decides, so each chunk is scheduled exactly once
+// however the two race — and when both are ready, demand wins; see
+// [Loader.claim]. Walking in order is also what keeps the schedule
+// chronological: chunk i is always launched before chunk i+1.
+//
+// Each worker sends into a channel with room for exactly one value, and only
+// one value is ever sent on it, so the send cannot block. A finished worker
+// therefore exits at once, holding nothing — which is the other half of the
+// fix. The old shape was an unbuffered channel per chunk with the worker
+// holding its permit until the loop took the candles, and that is precisely the
+// permit a nested call starved on.
 //
 // # Reduce
 //
@@ -641,20 +760,36 @@ func sourceFor(k plan.Kind) Source {
 // duplicate is dropped before it is ever yielded rather than after the whole
 // range has been assembled. Duplicates are real: substitution can overlap a
 // chunk boundary, and archives overshoot the range they were fetched for.
-func (l *Loader) stream(
-	ctx context.Context, req Request, chunks []plan.Chunk, now time.Time, yield func(Kline, error) bool,
+func (l *Loader) streamWith(
+	ctx context.Context, req Request, chunks []plan.Chunk, now time.Time,
+	fetch chunkFetcher, yield func(Kline, error) bool,
 ) {
 	// A cancel of our own, so that a consumer breaking out of the loop stops
-	// the workers rather than leaving them to finish into a channel nobody
-	// will read.
+	// the producer and the workers rather than leaving them to run for a loop
+	// that has gone.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	g, gctx := errgroup.WithContext(ctx)
 
-	out := make([]chan []Kline, len(chunks))
-	for i := range out {
-		out[i] = make(chan []Kline)
+	// out carries each chunk's result; demand is closed by the loop the moment
+	// it starts waiting for that chunk. Closing a channel is how Go broadcasts
+	// "this has happened" to any number of receivers, now or later: a receive
+	// from a closed channel never blocks.
+	out := make([]chan fetched, len(chunks))
+	demand := make([]chan struct{}, len(chunks))
+
+	for i := range chunks {
+		out[i] = make(chan fetched, 1)
+		demand[i] = make(chan struct{})
+	}
+
+	// The loop wants the first chunk before anything else can happen, so it
+	// is demanded before the producer exists. Otherwise the producer could
+	// reach it first and charge it to the speculative allowance, which would
+	// make a cold stream's first chunk wait for a slot it has no need of.
+	if len(chunks) > 0 {
+		close(demand[0])
 	}
 
 	var done atomic.Int64
@@ -665,15 +800,13 @@ func (l *Loader) stream(
 		defer close(producerDone)
 
 		for i, c := range chunks {
-			// In order, and before the goroutine starts. See the note above.
-			if err := l.sem.acquire(gctx); err != nil {
+			speculative, err := l.claim(gctx, demand[i])
+			if err != nil {
 				return
 			}
 
 			g.Go(func() error {
-				defer l.sem.release()
-
-				klines, err := l.work(gctx, req, c, now)
+				klines, err := fetch(gctx, req, c, now)
 
 				l.report(Progress{
 					Request: req, Source: sourceFor(c.Kind),
@@ -684,15 +817,19 @@ func (l *Loader) stream(
 				})
 
 				if err != nil {
+					// No result will carry the slot, so the worker gives
+					// it back itself.
+					if speculative {
+						l.spec.release()
+					}
+
 					return err
 				}
 
-				select {
-				case out[i] <- klines:
-					return nil
-				case <-gctx.Done():
-					return gctx.Err()
-				}
+				// Never blocks: capacity one, one send. See above.
+				out[i] <- fetched{klines: klines, speculative: speculative}
+
+				return nil
 			})
 		}
 	}()
@@ -700,10 +837,28 @@ func (l *Loader) stream(
 	// Everything started above is wound down here, on every path out of this
 	// function including a consumer that stopped early. Wait is safe to call
 	// after the deferred cancel has already ended the group.
+	//
+	// The order matters. The producer is joined first, so no new worker can
+	// start; then every worker, so no new result can arrive; and only then
+	// are the results nobody took drained and their slots given back. Draining
+	// any earlier could miss a result sent a moment later and leak its slot
+	// for the life of the Loader.
 	defer func() {
 		cancel()
 		<-producerDone
 		_ = g.Wait()
+
+		for i := range out {
+			// A select with a default case is a non-blocking receive: it takes
+			// a value if one is there and moves on if not.
+			select {
+			case r := <-out[i]:
+				if r.speculative {
+					l.spec.release()
+				}
+			default:
+			}
+		}
 	}()
 
 	// last is the open time most recently yielded, and the whole of the merge
@@ -717,18 +872,34 @@ func (l *Loader) stream(
 
 consume:
 	for i := range chunks {
-		var klines []Kline
+		// From here on this chunk is demanded: whatever the producer is
+		// waiting on, it may now launch the chunk without a speculative slot.
+		// The first was demanded before the producer started.
+		if i > 0 {
+			close(demand[i])
+		}
+
+		var r fetched
 
 		select {
-		case klines = <-out[i]:
+		case r = <-out[i]:
 		case <-gctx.Done():
 			// A worker failed, or the caller's context ended. Either way the
-			// error is on the group, and the wait below is where it is read —
-			// so this stops consuming rather than reporting anything itself.
+			// error is on the group or the context, and the wait below is
+			// where it is read — so this stops consuming rather than
+			// reporting anything itself. A result that arrived anyway is
+			// drained by the deferred shutdown.
 			break consume
 		}
 
-		for _, k := range klines {
+		// Taken, so it stops counting against the allowance: from here it is
+		// this iterator's current chunk, the one per stream the bound allows
+		// for.
+		if r.speculative {
+			l.spec.release()
+		}
+
+		for _, k := range r.klines {
 			// The closed range spelt out directly: before Start or after End is
 			// outside it. Written this way rather than against endExclusive
 			// because this is the one place in the pipeline whose subject is the
@@ -757,15 +928,11 @@ consume:
 	// errgroup only ever records an error a function passed to g.Go returned,
 	// and a cancellation of the *caller's* context sets none by itself. The
 	// window where that matters is narrow and real: the producer blocked in
-	// sem.acquire holding no workers, every worker launched so far already
+	// claim with no worker running, every worker launched so far already
 	// finished and returned nil. Cancel then, and Wait reports nil while the
 	// consumer has stopped part-way through the range — a short result with
 	// nothing to explain it, which is the one failure this package's whole
 	// error contract exists to prevent.
-	//
-	// The semaphore is shared across the Loader, so that window is not
-	// theoretical: during a FetchAll one request's producer can sit in acquire
-	// for as long as the other requests hold every permit.
 	//
 	// ctx here is this function's own derived context; the deferred cancel
 	// above has not run yet, so a non-nil error on it means the caller went
@@ -778,6 +945,52 @@ consume:
 	if err != nil {
 		yield(Kline{}, err)
 	}
+}
+
+// claim decides how the next chunk may start: on demand, or on a slot of the
+// speculative allowance. It reports which, and fails only when ctx has ended.
+//
+// Demand has priority, for the chunk the loop is waiting for must never wait
+// for a slot. A select statement with several ready cases picks one at random
+// — Go does that on purpose, so no case can starve another — which means a
+// single select over both would sometimes hand a demanded chunk a slot it then
+// holds for nothing. So demand is checked on its own first, and checked again
+// after a slot is won: a slot that tied with demand is given straight back.
+//
+// Either way exactly one of the two is claimed, because only the producer
+// calls this and it calls it once per chunk.
+func (l *Loader) claim(ctx context.Context, demanded <-chan struct{}) (speculative bool, err error) {
+	select {
+	case <-demanded:
+		return false, ctx.Err()
+	default:
+	}
+
+	select {
+	case <-demanded:
+		return false, ctx.Err()
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case l.spec <- struct{}{}:
+		// A send on the semaphore's channel is an acquire, spelt out here
+		// rather than through acquire because it is one case of three.
+	}
+
+	select {
+	case <-demanded:
+		l.spec.release()
+
+		return false, ctx.Err()
+	default:
+	}
+
+	if err := ctx.Err(); err != nil {
+		l.spec.release()
+
+		return false, err
+	}
+
+	return true, nil
 }
 
 // work fetches one planned chunk, holding the pipeline back if Binance says
@@ -797,6 +1010,10 @@ consume:
 // A ban is the exception on both: HTTP 418 means the address is barred for
 // anything from two minutes to three days, so waiting is not a strategy and
 // retrying earns the next, longer one.
+//
+// work itself holds no permit. Waiting at the gate therefore occupies none of
+// the concurrency limit — a paused pipeline is not a busy one — and the
+// permits are taken further down, one per source; see [Loader.source].
 func (l *Loader) work(ctx context.Context, req Request, c plan.Chunk, now time.Time) ([]Kline, error) {
 	for pauses := 0; ; pauses++ {
 		if err := l.gate.wait(ctx); err != nil {
@@ -827,9 +1044,11 @@ func (l *Loader) work(ctx context.Context, req Request, c plan.Chunk, now time.T
 // and then 404'd — a race with Binance publishing, or a mirror out of step.
 // It exists because "never" is a claim about somebody else's server.
 //
-// The fallbacks run sequentially, inside the permit this chunk already holds.
-// Acquiring more permits here is what the flat pool exists not to do: a worker
-// waiting on workers is the nested-semaphore deadlock in a new costume.
+// The fallbacks run sequentially, and the ladder holds no permit of its own
+// while they do. Each rung's [Loader.source] takes a permit for that one read
+// and gives it back before the next rung asks for one, so nothing here ever
+// holds a permit while waiting for another — a parent permit held across its
+// substitutes would be the nested-semaphore deadlock in a new costume.
 func (l *Loader) ladder(ctx context.Context, req Request, c plan.Chunk, now time.Time) ([]Kline, error) {
 	klines, err := l.source(ctx, req, c, now)
 	if err == nil || !errors.Is(err, ErrNotAvailable) {
@@ -859,7 +1078,23 @@ func (l *Loader) ladder(ctx context.Context, req Request, c plan.Chunk, now time
 	return out, nil
 }
 
-// source fetches exactly what the chunk names, with no fallback.
+// source fetches exactly what the chunk names, with no fallback, under one
+// permit of the Loader's concurrency limit.
+//
+// Where the permit is taken differs between the two kinds, and the archive
+// case is the subtle one. Taking it here, before cache.klines, would park a
+// caller on the limit *before* it had registered its key with the cache's
+// singleflight — so a second caller for the same archive could not join the
+// first one's download while the pool was full, and a joiner would hold a
+// permit for work somebody else was doing. The cache instead registers or joins
+// first and takes the permit inside the one shared load, for exactly that
+// load's lifetime; see cache.limit. A caller who joins holds nothing, and one
+// who walks away cannot give back a permit that was never its own.
+//
+// A REST range has no singleflight in front of it, so its permit is taken
+// here. It is held across the whole paginated read, including any wait the
+// REST cooldown imposes on its way in — see docs/architecture.md on why that
+// wait is bounded.
 func (l *Loader) source(ctx context.Context, req Request, c plan.Chunk, now time.Time) ([]Kline, error) {
 	if agg, isArchive := aggregationFor(c.Kind); isArchive {
 		return l.cache.klines(ctx,
@@ -874,6 +1109,12 @@ func (l *Loader) source(ctx context.Context, req Request, c plan.Chunk, now time
 	}
 
 	if c.Kind == plan.KindRESTRange {
+		release, err := l.sem.hold(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+
 		return l.rest.klines(ctx,
 			restRef{
 				Market:   req.Market,
@@ -1127,10 +1368,25 @@ func (s semaphore) acquire(ctx context.Context) error {
 }
 
 // release returns a permit. It must be called exactly once per successful
-// acquire; a deferred call at the top of the worker is how that is kept true
+// acquire; a deferred call right after the acquire is how that is kept true
 // along every path out, including a panic.
 func (s semaphore) release() {
 	<-s
+}
+
+// hold is acquire that hands back its own release, for a caller that is given
+// the semaphore as a function rather than as a value — the cache, which is told
+// how to take a permit without being told what a Loader is.
+//
+// s.release is a method value: the method bound to this particular s, usable
+// as an ordinary func(). The caller defers it, and calling it exactly once is
+// then the same promise acquire and release already make.
+func (s semaphore) hold(ctx context.Context) (func(), error) {
+	if err := s.acquire(ctx); err != nil {
+		return nil, err
+	}
+
+	return s.release, nil
 }
 
 // gate holds every worker back until an instant, and is how one chunk's rate

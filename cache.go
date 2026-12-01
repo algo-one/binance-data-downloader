@@ -134,6 +134,37 @@ type cache struct {
 	// The zero value is ready to use, which is why there is no constructor call
 	// for it in [newCache].
 	sf singleflight.Group
+
+	// limit takes one permit of the owning Loader's concurrency limit and
+	// returns the function that gives it back. Nil means no limit, which is
+	// what a cache built on its own in a test has.
+	//
+	// # Why it is taken inside the shared load and not before it
+	//
+	// It is called at the top of the function singleflight runs, so the one
+	// load that actually happens holds one permit for its own lifetime, and
+	// releases it whatever way that load ends. Every caller registers or joins
+	// the key *before* anybody waits for a permit, which keeps requirement 5
+	// true however full the pool is, and a caller that merely joins holds no
+	// permit at all — it is waiting on work, not doing it.
+	//
+	// The other order is the bug the loader once had. A caller that took a
+	// permit first and then joined somebody else's load held a slot while doing
+	// nothing; and a caller that walks away from a load it joined must not be
+	// able to give back a permit it never took. Here it cannot: the permit
+	// belongs to the load, and only the load releases it.
+	//
+	// The load runs under its leader's context, so a leader cancelled while
+	// waiting for a permit ends the load with a context error. Joiners see that
+	// as a foreign cancellation and ask again — the edge [cache.klines]
+	// already retries around.
+	limit func(context.Context) (release func(), err error)
+
+	// testHookRegistered, when set, is called with the key each time a caller
+	// has registered with or joined the singleflight group. Tests use it to
+	// observe the order and the moment of registration, which nothing else
+	// exposes. Nil in production.
+	testHookRegistered func(key string)
 }
 
 // newCache returns a cache rooted at dir, downloading through dl.
@@ -329,11 +360,27 @@ func (c *cache) klines(ctx context.Context, ref archiveRef, spec decodeSpec) ([]
 		// from a download that is still running for somebody else, and only a
 		// channel can be selected against ctx.Done().
 		ch := c.sf.DoChan(p.parquet, func() (any, error) {
+			// The permit belongs to this load, not to any caller. See the
+			// note on cache.limit.
+			if c.limit != nil {
+				release, err := c.limit(ctx)
+				if err != nil {
+					return nil, err
+				}
+				defer release()
+			}
+
 			// The result crosses back as `any`, which is Go's empty interface:
 			// a value of any type at all. It is what a library written before
 			// generics has to use, and the type assertion below is the price.
 			return c.load(ctx, ref, spec, p)
 		})
+
+		// DoChan has returned, so this caller is registered — as the leader
+		// whose call is now running, or as a waiter on one already running.
+		if c.testHookRegistered != nil {
+			c.testHookRegistered(p.parquet)
+		}
 
 		select {
 		case <-ctx.Done():
