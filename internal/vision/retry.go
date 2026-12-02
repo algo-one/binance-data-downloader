@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/rand/v2"
 	"net/http"
@@ -398,11 +399,15 @@ func doWithRetry(ctx context.Context, client *http.Client, req *http.Request, p 
 		if transport == nil {
 			transport = http.DefaultTransport
 		}
-		if _, standard := transport.(*http.Transport); standard && errkind.IsRequestContext(ctx) {
-			attemptCtx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
-				conn, ok := info.Conn.(*tls.Conn)
-				http2.Store(ok && conn.ConnectionState().NegotiatedProtocol == "h2")
-			}})
+		if tr, standard := transport.(*http.Transport); standard && errkind.IsRequestContext(ctx) {
+			attemptCtx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+				GetConn: func(string) { http2.Store(false) },
+				GotConn: func(info httptrace.GotConnInfo) {
+					conn, tlsConn := info.Conn.(*tls.Conn)
+					h2c := !tlsConn && tr.Protocols != nil && tr.Protocols.UnencryptedHTTP2() && !tr.Protocols.HTTP1()
+					http2.Store(h2c || (tlsConn && conn.ConnectionState().NegotiatedProtocol == "h2"))
+				},
+			})
 		}
 		attemptReq := req.Clone(attemptCtx)
 
@@ -429,7 +434,27 @@ func doWithRetry(ctx context.Context, client *http.Client, req *http.Request, p 
 			attemptReq.Body = body
 		}
 
-		resp, err := client.Do(attemptReq)
+		// A redirect may switch from a native connection to a registered
+		// alternate transport that emits no trace. Clear the previous hop.
+		attemptClient := *client
+		if errkind.IsRequestContext(ctx) {
+			attemptClient.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+				http2.Store(false)
+				if client.CheckRedirect != nil {
+					return client.CheckRedirect(next, via)
+				}
+				if len(via) >= 10 {
+					return errors.New("stopped after 10 redirects")
+				}
+				return nil
+			}
+		}
+		resp, err := attemptClient.Do(attemptReq)
+		// Preserve connection evidence alongside the body, rather than trusting
+		// ProtoMajor on a response supplied by an alternate RoundTripper.
+		if err == nil && resp != nil && resp.ProtoMajor == 2 && http2.Load() {
+			resp.Body = &nativeHTTP2Body{ReadCloser: resp.Body}
+		}
 
 		// The REST policy sees the response first, before anything below can
 		// drain it or decide to try again. See Policy.Observe.
@@ -444,7 +469,7 @@ func doWithRetry(ctx context.Context, client *http.Client, req *http.Request, p 
 			if ctx.Err() != nil {
 				// The standard HTTP/2 transport returns bare Canceled here,
 				// unlike transports that preserve the request cause.
-				if http2.Load() {
+				if resp == nil && http2.Load() {
 					if urlErr, ok := err.(*url.Error); ok { //nolint:errorlint // Only the client’s direct wrapper is trusted.
 						marked := errkind.MarkHTTP2Cancellation(ctx, urlErr.Err)
 						if errkind.IsContextInterruption(marked) {
@@ -491,7 +516,10 @@ func doWithRetry(ctx context.Context, client *http.Client, req *http.Request, p 
 		}
 
 		if err := p.wait(ctx, delay); err != nil {
-			return nil, errkind.Interrupted(ctx, err)
+			if errkind.IsRequestContext(ctx) {
+				return nil, errkind.Interrupted(ctx, err)
+			}
+			return nil, errkind.MarkContextInterruption(ctx, err)
 		}
 	}
 }
@@ -664,3 +692,6 @@ func parseRetryAfter(header string, now time.Time) retryHint {
 
 	return h
 }
+
+// nativeHTTP2Body records that the standard transport obtained an HTTP/2 connection.
+type nativeHTTP2Body struct{ io.ReadCloser }

@@ -295,7 +295,7 @@ func (d *Downloader) Download(ctx context.Context, key string, dst io.Writer) (R
 		// Naming the byte count turns "connection reset" into something a
 		// reader can act on: reset after 0 bytes is a different problem from
 		// reset after 90 MB.
-		return Result{}, fmt.Errorf("downloading %q: after %d bytes: %w", key, n, markBodyInterruption(ctx, d.client, resp, err))
+		return Result{}, fmt.Errorf("downloading %q: after %d bytes: %w", key, n, markBodyInterruption(ctx, resp, err))
 	}
 
 	// A body shorter than its declared length means a truncated transfer.
@@ -332,7 +332,7 @@ func (d *Downloader) Checksum(ctx context.Context, archiveKey string) (string, e
 
 	sum, err := ReadChecksum(resp.Body, path.Base(archiveKey))
 	if err != nil {
-		return "", fmt.Errorf("reading %q: %w", key, markBodyInterruption(ctx, d.client, resp, err))
+		return "", fmt.Errorf("reading %q: %w", key, markBodyInterruption(ctx, resp, err))
 	}
 
 	return sum, nil
@@ -512,12 +512,8 @@ func FormatChecksum(sum, name string) string {
 
 // HTTP/2 body reads from the standard transport can also lose the private
 // request cause. Restrict this fallback to its exact cancellation sentinel.
-func markBodyInterruption(ctx context.Context, client *http.Client, resp *http.Response, err error) error {
-	transport := client.Transport
-	if transport == nil {
-		transport = http.DefaultTransport
-	}
-	if _, ok := transport.(*http.Transport); ok && resp.ProtoMajor == 2 {
+func markBodyInterruption(ctx context.Context, resp *http.Response, err error) error {
+	if _, ok := resp.Body.(*nativeHTTP2Body); ok {
 		if marked := errkind.MarkHTTP2Cancellation(ctx, err); errkind.IsContextInterruption(marked) {
 			return marked
 		}

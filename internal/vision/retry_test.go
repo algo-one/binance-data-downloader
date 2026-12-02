@@ -931,7 +931,7 @@ func TestHTTP2BodyCancellationOrigin(t *testing.T) {
 				t.Fatal(err)
 			}
 			client := srv.Client()
-			resp, err := client.Do(req)
+			resp, err := doWithRetry(ctx, client, req, Policy{MaxAttempts: 1})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -941,8 +941,122 @@ func TestHTTP2BodyCancellationOrigin(t *testing.T) {
 			}
 			stop()
 			_, err = io.ReadAll(resp.Body)
-			if !errkind.IsContextInterruption(markBodyInterruption(ctx, client, resp, err)) {
+			if !errkind.IsContextInterruption(markBodyInterruption(ctx, resp, err)) {
 				t.Fatalf("body cancellation not marked: %v", err)
+			}
+		})
+	}
+}
+
+type originRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f originRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type originBody struct{ ctx context.Context }
+
+func (b originBody) Read([]byte) (int, error) { <-b.ctx.Done(); return 0, context.Canceled }
+func (originBody) Close() error               { return nil }
+
+func TestHTTP2CancellationProvenance(t *testing.T) {
+	for _, tc := range []struct{ name string }{{"redirect callback"}, {"alternate body"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx, release := errkind.RequestContext(parent)
+			defer release()
+			var client *http.Client
+			var endpoint string
+			if tc.name == "redirect callback" {
+				srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					http.Redirect(w, r, "/next", http.StatusFound)
+				}))
+				srv.EnableHTTP2 = true
+				srv.StartTLS()
+				defer srv.Close()
+				client, endpoint = srv.Client(), srv.URL
+				client.CheckRedirect = func(*http.Request, []*http.Request) error {
+					cancel()
+					<-ctx.Done()
+					return context.Canceled
+				}
+			} else {
+				tr := http.DefaultTransport.(*http.Transport).Clone()
+				tr.RegisterProtocol("http", originRoundTrip(func(r *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: 200, ProtoMajor: 2, Body: originBody{r.Context()}, Header: make(http.Header)}, nil
+				}))
+				client, endpoint = &http.Client{Transport: tr}, "http://example.invalid"
+			}
+			resp, err := doWithRetry(ctx, client, newTestRequest(t, ctx, endpoint), Policy{MaxAttempts: 1})
+			if tc.name == "alternate body" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = resp.Body.Close() }()
+				cancel()
+				_, err = io.ReadAll(resp.Body)
+				err = markBodyInterruption(ctx, resp, err)
+			}
+			if !errors.Is(err, context.Canceled) || errkind.IsContextInterruption(err) {
+				t.Fatalf("independent cancellation classified as request interruption: %v", err)
+			}
+		})
+	}
+}
+
+func TestUnencryptedHTTP2CancellationOrigin(t *testing.T) {
+	for _, tc := range []struct{ name string }{{"plain HTTP2 headers"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			entered := make(chan struct{})
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				close(entered)
+				<-r.Context().Done()
+			}))
+			srv.Config.Protocols = new(http.Protocols)
+			srv.Config.Protocols.SetUnencryptedHTTP2(true)
+			srv.Start()
+			defer srv.Close()
+			tr := http.DefaultTransport.(*http.Transport).Clone()
+			tr.Protocols = new(http.Protocols)
+			tr.Protocols.SetUnencryptedHTTP2(true)
+			defer tr.CloseIdleConnections()
+			parent, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx, release := errkind.RequestContext(parent)
+			defer release()
+			result := make(chan error, 1)
+			go func() {
+				resp, err := doWithRetry(ctx, &http.Client{Transport: tr}, newTestRequest(t, ctx, srv.URL), Policy{MaxAttempts: 1})
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+				result <- err
+			}()
+			<-entered
+			cancel()
+			if err := <-result; !errkind.IsContextInterruption(err) {
+				t.Fatalf("HTTP/2 cancellation not marked: %v", err)
+			}
+		})
+	}
+}
+
+func TestRetryWaitDoesNotExposeUnrelatedCause(t *testing.T) {
+	for _, tc := range []struct{ name string }{{"listing or REST"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			cause := errors.New("unrelated sentinel")
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			client := &http.Client{Transport: originRoundTrip(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
+			})}
+			policy := testPolicy()
+			policy.After = func(time.Duration) <-chan time.Time { cancel(cause); return make(chan time.Time) }
+			resp, err := doWithRetry(ctx, client, newTestRequest(t, ctx, "http://example.invalid"), policy)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			if !errors.Is(err, context.Canceled) || errors.Is(err, cause) {
+				t.Fatalf("retry wait exposed unrelated cause: %v", err)
 			}
 		})
 	}
