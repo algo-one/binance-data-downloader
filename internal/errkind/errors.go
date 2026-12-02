@@ -4,7 +4,9 @@ package errkind
 import (
 	"context"
 	"errors"
+	"net"
 	"reflect"
+	"sync/atomic"
 	"time"
 )
 
@@ -38,13 +40,17 @@ func MarkContextInterruption(ctx context.Context, err error) error {
 	if IsContextInterruption(err) {
 		return err
 	}
-	status := ctx.Err()
+	status := ContextStatus(ctx)
 	if status == nil {
 		return err
 	}
 	// Walk both ordinary and joined errors. Do not invoke an arbitrary Is
 	// method: a timeout can match a context sentinel without originating there.
-	cause := context.Cause(ctx)
+	causeContext := ctx
+	if request, ok := ctx.(*requestContext); ok {
+		causeContext = request.Context
+	}
+	cause := context.Cause(causeContext)
 	var contains func(error) bool
 	contains = func(current error) bool {
 		if current == nil {
@@ -64,7 +70,13 @@ func MarkContextInterruption(ctx context.Context, err error) error {
 		}
 		return contains(errors.Unwrap(current))
 	}
-	if contains(err) || (status == context.Canceled && containsStatus(err, status)) {
+	request, isRequest := ctx.(*requestContext)
+	var timeout net.Error
+	independentTimeout := errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &timeout) && timeout.Timeout())
+	// A private cause wins even when another timeout is joined to it. The
+	// sentinel fallback is weaker: cleanup can read Err after an independent
+	// timeout, so it cannot override a timeout in the returned error.
+	if contains(err) || (isRequest && request.observed.Load() && !independentTimeout && errors.Is(status, context.Canceled) && containsStatus(err, status)) {
 		if parent, ok := ctx.Value(requestParentKey{}).(context.Context); ok {
 			return &contextInterruptionError{error: err, status: parent.Err(), cause: context.Cause(parent)}
 		}
@@ -86,11 +98,30 @@ type requestParentKey struct{}
 type requestCancellationError struct{ status error }
 type requestContext struct {
 	context.Context
-	parent context.Context
+	parent   context.Context
+	observed atomic.Bool
 }
 
 // Deadline exposes the parent deadline without letting it cancel the child directly.
-func (c requestContext) Deadline() (time.Time, bool) { return c.parent.Deadline() }
+func (c *requestContext) Deadline() (time.Time, bool) { return c.parent.Deadline() }
+
+// Err records a canceled status actually read from this request by its consumer.
+// The status remains the standard sentinel; only the observation is private.
+func (c *requestContext) Err() error {
+	err := c.Context.Err()
+	if err != nil {
+		c.observed.Store(true)
+	}
+	return err
+}
+
+// ContextStatus checks status without making the classifier its own evidence.
+func ContextStatus(ctx context.Context) error {
+	if request, ok := ctx.(*requestContext); ok {
+		return request.Context.Err()
+	}
+	return ctx.Err()
+}
 
 func (e *requestCancellationError) Error() string {
 	return e.status.Error()
@@ -106,7 +137,7 @@ func RequestContext(parent context.Context) (context.Context, func()) {
 	if parent.Err() != nil {
 		cancel(&requestCancellationError{status: parent.Err()})
 	}
-	return requestContext{Context: ctx, parent: parent}, func() { stop(); cancel(nil) }
+	return &requestContext{Context: ctx, parent: parent}, func() { stop(); cancel(nil) }
 }
 
 func containsStatus(err, status error) bool {

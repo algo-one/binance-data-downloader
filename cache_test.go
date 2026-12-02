@@ -2314,11 +2314,15 @@ func TestCacheRetriesCanceledParquetMiss(t *testing.T) {
 	}
 }
 
+var errOriginDiagnostic = errors.New("independent transport diagnostic")
+
 type originTransport struct {
-	joined  bool
-	started chan struct{}
-	release chan struct{}
-	calls   atomic.Int64
+	joined            bool
+	independentJoined bool
+	cleanupRead       bool
+	started           chan struct{}
+	release           chan struct{}
+	calls             atomic.Int64
 }
 
 func (tr *originTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -2331,18 +2335,26 @@ func (tr *originTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		return nil, errors.Join(req.Context().Err(), errors.New("transport diagnostic"))
 	}
 	<-tr.release
+	if tr.independentJoined {
+		if tr.cleanupRead {
+			_ = req.Context().Err()
+		}
+		return nil, errors.Join(context.DeadlineExceeded, context.Canceled, errOriginDiagnostic)
+	}
 	return nil, fmt.Errorf("independent transport deadline: %w", context.DeadlineExceeded)
 }
 
 func TestCacheTransportCancellationOrigin(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		joined bool
-	}{{"joined leader cancellation", true}, {"independent deadline", false}} {
+		name              string
+		joined            bool
+		independentJoined bool
+		cleanupRead       bool
+	}{{"joined leader cancellation", true, false, false}, {"independent deadline", false, false, false}, {"independent joined cancellation", false, true, false}, {"independent joined cancellation with cleanup read", false, true, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			tr := &originTransport{joined: tc.joined, started: make(chan struct{}), release: make(chan struct{})}
+			tr := &originTransport{joined: tc.joined, independentJoined: tc.independentJoined, cleanupRead: tc.cleanupRead, started: make(chan struct{}), release: make(chan struct{})}
 			unblock := sync.OnceFunc(func() { close(tr.release) })
 			defer unblock()
 			policy := fastPolicy()
@@ -2378,7 +2390,7 @@ func TestCacheTransportCancellationOrigin(t *testing.T) {
 				if !errors.Is(got, ErrNotAvailable) || tr.calls.Load() != 2 {
 					t.Fatalf("joined: %v, calls %d", got, tr.calls.Load())
 				}
-			} else if !errors.Is(got, context.DeadlineExceeded) || tr.calls.Load() != 1 {
+			} else if !errors.Is(got, context.DeadlineExceeded) || (tc.independentJoined && !errors.Is(got, errOriginDiagnostic)) || tr.calls.Load() != 1 {
 				t.Fatalf("independent: %v, calls %d", got, tr.calls.Load())
 			}
 		})

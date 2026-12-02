@@ -425,7 +425,7 @@ func doWithRetry(ctx context.Context, client *http.Client, req *http.Request, p 
 		case err != nil:
 			// An ended context stops retries, but it may have ended after an
 			// independent HTTP timeout. Preserve the failed attempt's cause.
-			if ctx.Err() != nil {
+			if errkind.ContextStatus(ctx) != nil {
 				return nil, errkind.MarkContextInterruption(ctx, err)
 			}
 
