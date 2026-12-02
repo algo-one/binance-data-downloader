@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/quagmt/udecimal"
+
+	"github.com/algo-one/binance-data-downloader/internal/errkind"
 )
 
 // This file is the codec: the one place where the format Binance publishes
@@ -357,7 +359,7 @@ func decodeCSV(ctx context.Context, r io.Reader, spec decodeSpec) iter.Seq2[Klin
 					// Not wrapped in ErrCorruptArchive: nothing is wrong with
 					// the data. The caller stopped asking, and context.Canceled
 					// or context.DeadlineExceeded is what they test for.
-					yield(Kline{}, fmt.Errorf("decoding row %d: %w", row, err))
+					yield(Kline{}, fmt.Errorf("decoding row %d: %w", row, errkind.Interrupted(ctx, err)))
 
 					return
 				}

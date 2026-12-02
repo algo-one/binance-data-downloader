@@ -2319,6 +2319,7 @@ var errOriginDiagnostic = errors.New("independent transport diagnostic")
 type originTransport struct {
 	joined            bool
 	independentJoined bool
+	genericCanceled   bool
 	cleanupRead       bool
 	started           chan struct{}
 	release           chan struct{}
@@ -2335,6 +2336,9 @@ func (tr *originTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		return nil, errors.Join(req.Context().Err(), errors.New("transport diagnostic"))
 	}
 	<-tr.release
+	if tr.genericCanceled {
+		return nil, errors.Join(context.Canceled, errOriginDiagnostic)
+	}
 	if tr.independentJoined {
 		if tr.cleanupRead {
 			_ = req.Context().Err()
@@ -2350,22 +2354,32 @@ func TestCacheTransportCancellationOrigin(t *testing.T) {
 		joined            bool
 		independentJoined bool
 		cleanupRead       bool
-	}{{"joined leader cancellation", true, false, false}, {"independent deadline", false, false, false}, {"independent joined cancellation", false, true, false}, {"independent joined cancellation with cleanup read", false, true, true}} {
+		genericCanceled   bool
+		clientTimeout     bool
+	}{{"joined leader cancellation", true, false, false, false, false}, {"joined cancellation with client timeout", true, false, false, false, true}, {"independent deadline", false, false, false, false, false}, {"independent canceled with diagnostic", false, false, false, true, false}, {"independent joined cancellation", false, true, false, false, false}, {"independent joined cancellation with cleanup read", false, true, true, false, false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			tr := &originTransport{joined: tc.joined, independentJoined: tc.independentJoined, cleanupRead: tc.cleanupRead, started: make(chan struct{}), release: make(chan struct{})}
+			tr := &originTransport{joined: tc.joined, independentJoined: tc.independentJoined, cleanupRead: tc.cleanupRead, genericCanceled: tc.genericCanceled, started: make(chan struct{}), release: make(chan struct{})}
 			unblock := sync.OnceFunc(func() { close(tr.release) })
 			defer unblock()
 			policy := fastPolicy()
 			policy.MaxAttempts = 1
-			c, err := newCache(t.TempDir(), vision.NewDownloader("http://example.invalid", &http.Client{Transport: tr}, policy))
+			client := &http.Client{Transport: tr}
+			if tc.clientTimeout {
+				client.Timeout = time.Minute
+			}
+			c, err := newCache(t.TempDir(), vision.NewDownloader("http://example.invalid", client, policy))
 			if err != nil {
 				t.Fatal(err)
 			}
 			registered := make(chan struct{}, 4)
 			c.testHookRegistered = func(string) { registered <- struct{}{} }
 			leaderCtx, stop := context.WithTimeout(ctx, 200*time.Millisecond)
+			if tc.clientTimeout {
+				stop()
+				leaderCtx, stop = context.WithCancel(context.Background())
+			}
 			defer stop()
 			leader := make(chan error, 1)
 			go func() { _, err := c.klines(leaderCtx, testRef(), testSpec()); leader <- err }()
@@ -2390,8 +2404,50 @@ func TestCacheTransportCancellationOrigin(t *testing.T) {
 				if !errors.Is(got, ErrNotAvailable) || tr.calls.Load() != 2 {
 					t.Fatalf("joined: %v, calls %d", got, tr.calls.Load())
 				}
-			} else if !errors.Is(got, context.DeadlineExceeded) || (tc.independentJoined && !errors.Is(got, errOriginDiagnostic)) || tr.calls.Load() != 1 {
+			} else if (!tc.genericCanceled && !errors.Is(got, context.DeadlineExceeded)) || ((tc.independentJoined || tc.genericCanceled) && !errors.Is(got, errOriginDiagnostic)) || tr.calls.Load() != 1 {
 				t.Fatalf("independent: %v, calls %d", got, tr.calls.Load())
+			}
+		})
+	}
+}
+
+func TestCacheRetriesCanceledPermitWithCause(t *testing.T) {
+	for _, tc := range []struct{ name string }{{"distinct leader cause"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, requests, want, _ := warmCache(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			entered := make(chan struct{})
+			registered := make(chan struct{}, 4)
+			var calls atomic.Int64
+			c.limit = func(ctx context.Context) (func(), error) {
+				if calls.Add(1) == 1 {
+					close(entered)
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return func() {}, nil
+			}
+			c.testHookRegistered = func(string) { registered <- struct{}{} }
+			leaderCtx, stop := context.WithCancelCause(ctx)
+			leader := make(chan error, 1)
+			go func() { _, err := c.klines(leaderCtx, testRef(), testSpec()); leader <- err }()
+			awaitCacheEvent(t, ctx, entered)
+			awaitCacheEvent(t, ctx, registered)
+			type result struct {
+				rows []Kline
+				err  error
+			}
+			waiter := make(chan result, 1)
+			go func() { rows, err := c.klines(ctx, testRef(), testSpec()); waiter <- result{rows, err} }()
+			awaitCacheEvent(t, ctx, registered)
+			stop(errors.New("leader stopped"))
+			if err := awaitCacheEvent(t, ctx, leader); !errors.Is(err, context.Canceled) {
+				t.Fatalf("leader: %v", err)
+			}
+			got := awaitCacheEvent(t, ctx, waiter)
+			if got.err != nil || len(got.rows) != len(want) || calls.Load() != 2 || requests.Load() != 2 {
+				t.Fatalf("waiter: %d rows, %v, %d permits, %d requests", len(got.rows), got.err, calls.Load(), requests.Load())
 			}
 		})
 	}

@@ -14,6 +14,8 @@ import (
 
 	"github.com/parquet-go/parquet-go"
 	"github.com/quagmt/udecimal"
+
+	"github.com/algo-one/binance-data-downloader/internal/errkind"
 )
 
 // This file is tier 2 of the cache: the columnar form of an archive, and the
@@ -319,7 +321,7 @@ func writeRows(
 	// decoding. What this catches is the case where the last row arrived just
 	// as the caller gave up, and it costs one atomic load per file.
 	if err := ctx.Err(); err != nil {
-		return rows, err
+		return rows, errkind.Interrupted(ctx, err)
 	}
 
 	return rows, nil

@@ -405,7 +405,10 @@ func (c *cache) klinesWithCompletion(ctx context.Context, loader *Loader, retry 
 					c.sf.Forget(p.parquet)
 					delete(c.flights, p.parquet)
 					c.flightMu.Unlock()
-					return nil, errkind.MarkContextInterruption(ctx, err)
+					if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+						return nil, errkind.Interrupted(ctx, err)
+					}
+					return nil, err
 				}
 				defer release()
 			}

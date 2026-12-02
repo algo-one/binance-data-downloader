@@ -364,6 +364,17 @@ func (p Policy) wait(ctx context.Context, d time.Duration) error {
 // so this is free; the check below states the requirement rather than assuming
 // it, because a future POST with a one-shot body would otherwise be retried as
 // an empty request and fail in a way that looks like a server bug.
+type originTransportAdapter struct {
+	base     http.RoundTripper
+	original context.Context
+}
+
+// RoundTrip observes the context after the client has applied its timeout.
+func (t originTransportAdapter) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx := errkind.TransportContext(t.original, req.Context())
+	return t.base.RoundTrip(req.WithContext(ctx))
+}
+
 func doWithRetry(ctx context.Context, client *http.Client, req *http.Request, p Policy) (*http.Response, error) {
 	p = p.withDefaults()
 
@@ -413,7 +424,18 @@ func doWithRetry(ctx context.Context, client *http.Client, req *http.Request, p 
 			attemptReq.Body = body
 		}
 
-		resp, err := client.Do(attemptReq)
+		// net/http may derive another context for Client.Timeout. Observe the
+		// context the transport reads, while retaining the client's settings and
+		// the underlying shared connection pool.
+		requestClient := client
+		if errkind.IsRequestContext(ctx) && client.Timeout > 0 && client.Transport != nil {
+			if _, standard := client.Transport.(*http.Transport); !standard {
+				copyClient := *client
+				copyClient.Transport = originTransportAdapter{base: client.Transport, original: ctx}
+				requestClient = &copyClient
+			}
+		}
+		resp, err := requestClient.Do(attemptReq)
 
 		// The REST policy sees the response first, before anything below can
 		// drain it or decide to try again. See Policy.Observe.

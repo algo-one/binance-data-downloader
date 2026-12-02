@@ -71,8 +71,7 @@ func MarkContextInterruption(ctx context.Context, err error) error {
 		return contains(errors.Unwrap(current))
 	}
 	request, isRequest := ctx.(*requestContext)
-	var timeout net.Error
-	independentTimeout := errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &timeout) && timeout.Timeout())
+	independentTimeout := errors.Is(err, context.DeadlineExceeded) || containsTimeout(err)
 	// A private cause wins even when another timeout is joined to it. The
 	// sentinel fallback is weaker: cleanup can read Err after an independent
 	// timeout, so it cannot override a timeout in the returned error.
@@ -84,6 +83,26 @@ func MarkContextInterruption(ctx context.Context, err error) error {
 	}
 
 	return err
+}
+
+// containsTimeout inspects every branch: url.Error itself implements net.Error,
+// so errors.As alone can hide a timeout nested in a joined transport error.
+func containsTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	var timeout net.Error
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		return true
+	}
+	if many, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, child := range many.Unwrap() {
+			if containsTimeout(child) {
+				return true
+			}
+		}
+	}
+	return containsTimeout(errors.Unwrap(err))
 }
 
 // IsContextInterruption reports an error marked at the failing operation.
@@ -121,6 +140,38 @@ func ContextStatus(ctx context.Context) error {
 		return request.Context.Err()
 	}
 	return ctx.Err()
+}
+
+// IsRequestContext reports whether archive request origin tracking is active.
+func IsRequestContext(ctx context.Context) bool {
+	_, ok := ctx.(*requestContext)
+	return ok
+}
+
+// TransportContext tracks status reads on the context net/http actually gives
+// the transport, which can be a child made for Client.Timeout.
+func TransportContext(original, actual context.Context) context.Context {
+	request, ok := original.(*requestContext)
+	if !ok {
+		return actual
+	}
+	return &transportContext{Context: actual, request: request}
+}
+
+type transportContext struct {
+	context.Context
+	request *requestContext
+}
+
+// Err records a transport read of an ended request context.
+func (c *transportContext) Err() error {
+	err := c.Context.Err()
+	cause := reflect.ValueOf(context.Cause(c.Context))
+	requestCause := reflect.ValueOf(context.Cause(c.request.Context))
+	if err != nil && cause.IsValid() && requestCause.IsValid() && cause.Comparable() && requestCause.Comparable() && cause.Equal(requestCause) {
+		c.request.observed.Store(true)
+	}
+	return err
 }
 
 func (e *requestCancellationError) Error() string {
