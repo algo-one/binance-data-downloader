@@ -67,7 +67,11 @@ description = "Run all tests with the race detector"
 #   roughly 2-10x slower, which is a fine trade at this size.
 # -count=1 is Go's documented way to bypass the test result cache. Without it,
 #   an unchanged package reports a cached PASS and never actually runs.
-run = "gotestsum --format testname -- -race -count=1 ./..."
+# --format pkgname prints one line per package instead of one per test. A
+#   failing test still gets its full output and a summary at the end, so no
+#   failure detail is lost; a green run stays a few hundred bytes instead of
+#   ~90 KB of PASS lines, which matters when an agent reads the output.
+run = "gotestsum --format pkgname -- -race -count=1 ./..."
 
 [tasks.cover]
 description = "Run tests and open an HTML coverage report in the browser"
