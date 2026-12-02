@@ -466,6 +466,13 @@ replaces them. The derived parquet is left alone: it carries the archive's
 published hash in its footer, so it is still valid data, and the cache is
 documented to keep serving from tier 2 when tier 1 has been pruned.
 
+Before deleting, `-rm` takes the entry's lock exclusively and verifies it again.
+The cache may be shared with another Loader or another `bmd`, and between the
+report and the delete the entry can have been repaired, refetched or pruned. An
+entry that now passes, or whose archive is gone, is kept, and a
+`not removed: <archive> (<why>)` line beside its failure says so. See
+[caching.md](caching.md#sharing-a-cache-directory).
+
 It does not delete everything it reports, and the distinction matters more than
 it looks. A failure is only a reason to throw away up to 93 MB when it is a fact
 about the *data*:

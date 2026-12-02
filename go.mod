@@ -114,6 +114,15 @@ require (
 	// so it is gone.
 	golang.org/x/sync v0.22.0
 
+	// x/sys gives internal/cachefs the operating system's file locks — flock(2)
+	// on Linux and macOS, LockFileEx on Windows — and, on Windows, the
+	// write-through rename that tier-1 publication needs. The standard library
+	// exposes neither portably. It was already in the graph as a dependency of
+	// parquet-go; Stage 4 of the December 2026 review fixes made it
+	// direct at the same version, so taking it on moved neither the floor nor
+	// anything else in the module graph.
+	golang.org/x/sys v0.47.0
+
 	// x/time/rate is the token bucket that paces calls to
 	// data-api.binance.vision. That endpoint — unlike the archive bucket — has a
 	// published quota of 6000 request-weight per minute per IP, and exceeding it
@@ -139,11 +148,12 @@ require (
 // here is enough. govulncheck reports it as uncalled either way; it is fixed
 // rather than waived because it was free to fix.
 //
-// golang.org/x/sys is on v0.47.0, which closes GO-2026-5024. It sat at v0.38.0
-// with that advisory open through Stage 5, because the fix declares
-// `go 1.25.0` and the floor was still 1.24 — govulncheck confirmed nothing here
-// called it, so the trade was to wait. Stage 6 moved the floor for other
-// reasons and this came along for free.
+// golang.org/x/sys used to sit here, on v0.47.0, which closes GO-2026-5024. It
+// sat at v0.38.0 with that advisory open through Stage 5, because the fix
+// declares `go 1.25.0` and the floor was still 1.24 — govulncheck confirmed
+// nothing here called it, so the trade was to wait. Stage 6 moved the floor for
+// other reasons and this came along for free. It is a direct dependency now; see
+// the require block above.
 require (
 	github.com/andybalholm/brotli v1.1.1 // indirect
 	github.com/google/uuid v1.6.0 // indirect
@@ -152,6 +162,5 @@ require (
 	github.com/parquet-go/jsonlite v1.0.0 // indirect
 	github.com/pierrec/lz4/v4 v4.1.21 // indirect
 	github.com/twpayne/go-geom v1.6.1 // indirect
-	golang.org/x/sys v0.47.0 // indirect
 	google.golang.org/protobuf v1.34.2 // indirect
 )

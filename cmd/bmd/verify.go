@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	binancedata "github.com/algo-one/binance-data-downloader"
+	"github.com/algo-one/binance-data-downloader/internal/cachefs"
 )
 
 // verify re-hashes every cached archive against its .CHECKSUM sidecar.
@@ -69,12 +70,47 @@ Flags:
 		return err
 	}
 
-	return runVerify(ctx, l, stdout, stderr, *remove, common.quiet, common.verbose)
+	// -rm deletes through the cache's own per-entry locks, and a lock file's
+	// path is computed from the cache root — so the command needs the root
+	// the library will use, settled the same way: flag, then environment,
+	// then the default. Only -rm needs it; a read-only verify leaves this "".
+	root := ""
+
+	if *remove {
+		root, err = verifyRoot(&common, fs)
+		if err != nil {
+			return err
+		}
+	}
+
+	return runVerify(ctx, l, root, stdout, stderr, *remove, common.quiet, common.verbose)
+}
+
+// verifyRoot is the absolute cache root this command's loader uses.
+//
+// The default comes from internal/cachefs, the same function the library calls,
+// so the two cannot drift into naming different directories — which here would
+// mean taking locks nobody else takes.
+func verifyRoot(common *commonFlags, fs *flag.FlagSet) (string, error) {
+	dir, err := common.resolveCacheDir(fs)
+	if err != nil {
+		return "", err
+	}
+
+	if dir == "" {
+		dir, err = cachefs.DefaultDir()
+		if err != nil {
+			return "", err
+		}
+	}
+
+	return filepath.Abs(dir)
 }
 
 // runVerify walks the cache and reports. It is separate from flag parsing so a
-// test can drive it with a cache it built itself.
-func runVerify(ctx context.Context, l loader, stdout, stderr io.Writer, remove, quiet, verbose bool) error {
+// test can drive it with a cache it built itself. root is the cache root, used
+// only by -rm.
+func runVerify(ctx context.Context, l loader, root string, stdout, stderr io.Writer, remove, quiet, verbose bool) error {
 	var (
 		checked int
 		bytes   int64
@@ -134,7 +170,7 @@ func runVerify(ctx context.Context, l loader, stdout, stderr io.Writer, remove, 
 
 		if remove {
 			if removable(entry.Err) {
-				removeEntry(stdout, stderr, entry)
+				removeEntry(ctx, root, stdout, stderr, entry)
 			} else {
 				// Said out loud, and on stdout beside the failure it belongs
 				// to. A -rm that silently declines to remove something looks
@@ -213,7 +249,8 @@ func removable(err error) bool {
 	return errors.Is(err, binancedata.ErrChecksum) || errors.Is(err, os.ErrNotExist)
 }
 
-// removeEntry deletes a failed archive and the sidecar naming it.
+// removeEntry deletes a failed archive and the sidecar naming it — if they
+// still fail.
 //
 // Both, because they are one cache entry: an archive with no sidecar and a
 // sidecar with no archive are each treated as a miss by the read path, so
@@ -223,28 +260,36 @@ func removable(err error) bool {
 // the bytes Binance served, and the cache is documented to keep serving from
 // tier 2 when tier 1 has been pruned.
 //
+// # Why it verifies again before deleting
+//
+// The verdict in entry was reached under a shared lock that was released before
+// the entry reached this loop, and the cache may be shared — another Loader or
+// another bmd can have repaired, refetched or pruned the entry since. Deleting
+// on the old verdict could remove a healthy archive, or the sidecar a pruned
+// entry's parquet still depends on. cachefs.RemoveFailed takes the entry's lock
+// exclusively, re-verifies what is on disk now, and deletes only what still
+// fails. When it declines, that is said on stdout, beside the failure line, for
+// the same reason as the "not removed" line in runVerify.
+//
 // The sidecar's path comes from the entry rather than from ".CHECKSUM" spelled
 // out here. The suffix is Binance's naming rule, the library already knows it,
-// and a second copy of it in the CLI would go wrong silently if the two ever
-// disagreed: os.Remove on a name nothing matches returns ErrNotExist, which the
-// switch below treats as expected, so the archive would go and the orphan would
-// stay without a word.
-func removeEntry(stdout, stderr io.Writer, entry binancedata.CacheEntry) {
-	for _, path := range []string{entry.Path, entry.Sidecar} {
-		err := os.Remove(path)
+// and a second copy of it in the CLI could go wrong silently if the two ever
+// disagreed.
+func removeEntry(ctx context.Context, root string, stdout, stderr io.Writer, entry binancedata.CacheEntry) {
+	res, err := cachefs.RemoveFailed(ctx, root, entry.Path, entry.Sidecar)
 
-		switch {
-		case err == nil:
-			_, _ = fmt.Fprintf(stdout, "removed %s\n", filepath.Base(path))
+	for _, path := range res.Removed {
+		_, _ = fmt.Fprintf(stdout, "removed %s\n", filepath.Base(path))
+	}
 
-		case errors.Is(err, os.ErrNotExist):
-			// The sidecar's absence is one of the things that gets an archive
-			// reported in the first place, so this is expected rather than
-			// worth mentioning.
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "could not remove %s: %v\n", entry.Path, err)
 
-		default:
-			_, _ = fmt.Fprintf(stderr, "could not remove %s: %v\n", path, err)
-		}
+		return
+	}
+
+	if res.Kept != "" {
+		_, _ = fmt.Fprintf(stdout, "not removed: %s (%s)\n", filepath.Base(entry.Path), res.Kept)
 	}
 }
 

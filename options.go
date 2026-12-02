@@ -342,18 +342,32 @@ func WithRateLimit(weightPerSecond float64) Option {
 // WithHTTPClient supplies the [http.Client] used for every request.
 //
 // The default is a package-wide client built in internal/vision, and it is
-// worth knowing what you are replacing before you replace it. It clones
-// http.DefaultTransport — keeping proxy support and HTTP/2 negotiation, which
-// a hand-built &http.Transport{} silently drops — and raises
-// MaxIdleConnsPerHost from its default of 2 to 64, because every request this
-// library makes goes to one of three hosts. Passing http.DefaultClient here
-// means two idle connections per host, and a worker pool that re-handshakes
-// TCP and TLS for most of its downloads.
+// worth knowing what you are replacing before you replace it. It builds its own
+// *http.Transport rather than cloning the mutable http.DefaultTransport, with
+// the proxy taken from the environment and HTTP/2 negotiation switched on
+// explicitly (ForceAttemptHTTP2), and raises MaxIdleConnsPerHost from its
+// default of 2 to 64, because every request this library makes goes to one of
+// three hosts. Passing http.DefaultClient here means two idle connections per
+// host, and a worker pool that re-handshakes TCP and TLS for most of its
+// downloads. A hand-built &http.Transport{} gets neither the environment's
+// proxy nor HTTP/2 unless it sets them itself.
 //
 // It also deliberately sets no Client.Timeout. A timeout bounds the entire
 // exchange including the body read, so any value large enough for a 93 MB
 // archive on a slow link is far too large to catch a hung connection. Use the
 // context instead: it is per call and the caller owns it.
+//
+// # One behaviour that differs with your own client
+//
+// Callers asking for the same cached archive share one download, run under the
+// first caller's context. When that caller cancels, the others — whose own
+// contexts are still live — normally start the download again. Over HTTP/2 the
+// standard transport reports a cancellation without saying whose it was, and
+// the library recognises that report only on the transport it built and
+// controls. With a client supplied here, an HTTP/2 download interrupted by the
+// first caller's cancellation is passed to the other callers as that original
+// error, and no new shared download starts; they see context.Canceled although
+// their own context is live, and may simply ask again.
 func WithHTTPClient(client *http.Client) Option {
 	return optionFunc(func(c *loaderConfig) error {
 		if client == nil {

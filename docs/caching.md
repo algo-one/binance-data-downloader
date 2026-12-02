@@ -1,9 +1,12 @@
 # Caching
 
-> **Status:** live as of Stage 5. `cache.go` holds the tiers and the atomic
-> writes, `parquet.go` holds the schema and the footer stamp, and `CodecVersion`
-> lives in `codec.go`. Everything below is implemented; the measurements are
-> from the code rather than from estimates that preceded it.
+> **Status:** live as of Stage 5. `cache.go` holds the tiers, the atomic writes
+> and the walks, `cache_publish.go` the locked load and tier-1 publication,
+> `internal/cachefs` the per-entry locks, `parquet.go` the schema and the footer
+> stamp, and `CodecVersion` lives in `codec.go`. Everything below is
+> implemented; the measurements are from the code rather than from estimates
+> that preceded it. The sharing, publication and repair sections were added by
+> the December 2026 review fixes.
 
 ## The problem
 
@@ -160,6 +163,14 @@ Only the third can fire while the cache is byte-identical, and `CodecVersion` is
 a **compile-time constant** — it cannot differ between two runs of the same
 binary.
 
+A rebuild can find that tier 1 itself is damaged: the archive no longer decodes.
+The cache then re-hashes it — the only time a load re-hashes tier 1 — and if the
+bytes no longer match the sidecar, replaces the archive once from a
+checksum-verified download and rebuilds from that. An archive that still matches
+its sidecar and will not decode is exactly what Binance published, so another
+download would change nothing; it stays a decode error. See "Repairing a damaged
+archive" below.
+
 ### Why `CodecVersion` has to exist
 
 "Same ZIP ⟹ same Parquet" only holds if the *conversion* is also unchanged.
@@ -281,7 +292,8 @@ Files this library did not write are never touched, at any level: the name has
 to be one `archiveName` would have produced for the symbol, interval and
 granularity of the directory it sits in. A directory emptied by an eviction is
 removed, along with the parents that leaves empty, up to but not including the
-cache root.
+cache root. The `.bmd-locks` tree is not data and is never evicted; see "Sharing
+a cache directory".
 
 ## Integrity
 
@@ -294,11 +306,13 @@ it, and returns `ErrChecksum` on a mismatch — so unverified bytes never reach
 the cache, and the hash the cache stamps into the Parquet footer is one that was
 computed and checked rather than copied from the sidecar on faith.
 
-A **rebuild** does not re-hash either. It reads the stored archive and stamps
-the Parquet with the hash from the sidecar beside it, so bit rot in a stored
-archive would be inherited by the file built from it rather than caught. That
-is the same trade as the read path — verification happens where it is
-affordable — and `bmd verify` in Stage 8 is what closes it.
+A **rebuild** does not re-hash either, as long as the archive decodes. It reads
+the stored archive and stamps the Parquet with the hash from the sidecar beside
+it, so bit rot that still decodes would be inherited by the file built from it
+rather than caught. That is the same trade as the read path — verification
+happens where it is affordable — and `bmd verify` in Stage 8 is what closes it.
+Rot that stops the archive decoding is caught by the rebuild itself, which then
+re-hashes and repairs (below).
 
 The cache writes the sidecar itself, in the format Binance publishes: 64 hex
 digits, two spaces, the archive's name, no trailing newline. Two things follow.
@@ -321,7 +335,73 @@ Tier 1 is written archive first, sidecar second. That order gives the stronger
 invariant: a sidecar implies the archive beside it, so a crash between the two
 leaves an archive with no sidecar, which the next run treats as absent and
 downloads again. The reverse would leave a sidecar vouching for a file that is
-not there.
+not there. (A pruned entry is the one deliberate exception: its sidecar stays so
+that its Parquet can still be validated.)
+
+### Publishing tier 1 when something is already there
+
+A cold fill writes into an empty slot. Everything else — refetching a pruned
+archive, replacing half an entry, repairing a damaged archive, Binance
+republishing a month — writes over a generation that already exists, and there
+the danger is one specific state: **a sidecar naming hash A beside an archive
+with hash B.** Every Parquet built from that pair is stamped A over B's rows and
+passes every check a read makes. No single step produces it. A crash can, by
+keeping a later step and losing an earlier one, because a rename or an unlink is
+atomic but not durable until the directory itself is synced.
+
+So the publication has two branches, and every step in them is checked:
+
+- **The sidecar already names the new archive's hash** (a refetch after
+  pruning, or a repair from the same published bytes). It is right as it
+  stands, and is never removed or rewritten. The archive is synced, renamed into
+  place, and the rename confirmed durable. Then the Parquet is built.
+- **Otherwise** — no sidecar, one that will not parse, or one naming another
+  hash:
+  1. The sidecar is unlinked and the directory synced: the removal is on disk
+     before anything else changes. If the sync fails, the old archive is left
+     untouched.
+  2. If the sidecar was *already* absent but something of the entry is on disk,
+     the directory is synced anyway. An earlier attempt may have unlinked it and
+     failed at step 1's sync, and an unlink this process can no longer see may
+     still be undone by crash recovery.
+  3. The archive is renamed into place and the rename confirmed durable. If
+     either fails, nothing more is published: the sidecar stays absent, which
+     the next load reads as half an entry and downloads again.
+  4. The new sidecar is written — temporary file, sync, rename, directory sync.
+  5. The Parquet is built from the archive just published and stamped with the
+     hash this process computed over its bytes.
+
+A cold entry (no archive, sidecar or Parquet) needs no step 2: there is no old
+generation a crash could bring back.
+
+Once step 1 begins the sequence runs to its end or its first failure — never to a
+caller's cancellation, which is honoured only before it starts. Every state an
+interruption can leave is one the next load already knows what to do with: the
+old generation intact, or an archive with no sidecar, or a complete tier 1 with
+a stale or missing Parquet.
+
+"Durable" uses `fsync` on the directory on Linux and macOS. Windows cannot sync a
+directory; its renames use `MoveFileEx` with `MOVEFILE_WRITE_THROUGH`, which is
+documented not to return until the move is on disk, but it has no way to make an
+unlink durable on demand. So on Windows the branch that must invalidate a sidecar
+fails before it touches the old archive, and says why; cold fills and the
+matching-sidecar branch work as everywhere else.
+
+### Repairing a damaged archive
+
+Until December 2026 a damaged archive behind a Parquet that needed rebuilding
+failed every read of that month with `ErrCorruptArchive`, although Binance still
+served a good copy, until somebody ran `bmd verify -rm`. Now the rebuild that
+hits the decode error re-hashes the archive under the entry's exclusive lock:
+
+| What the re-hash finds | What happens |
+| --- | --- |
+| It still matches the sidecar | Nothing to repair: these are the published bytes. The decode error is returned. |
+| It no longer matches | One checksum-verified download replaces it, through the publication above, and the Parquet is built from the replacement. |
+| The download fails or does not verify | The failure is returned, with what was wrong with the old archive attached; the old archive and sidecar are left as they were. |
+
+The repair is attempted once per load, never in a loop, and a healthy Parquet
+hit never reaches it: a hit does not open the archive at all.
 
 ## Concurrency
 
@@ -353,6 +433,95 @@ abandoned, the final error retains the last leader's cause. An independent HTTP
 timeout, including an HTTP client's own deadline, keeps its network error and
 does not trigger another shared load. A caller whose context ends receives its
 own cancellation error.
+
+The marking needs evidence of where a cancellation came from, and one transport
+withholds it: the standard HTTP/2 implementation reports a cancelled request as
+a bare `context.Canceled`. The library recognises that report through a
+connection trace only on the transport it builds itself. With a client supplied
+through `WithHTTPClient`, an HTTP/2 download interrupted by its leader's
+cancellation therefore reaches the live waiters as the original error, and no
+new shared load starts — they see `context.Canceled` although their own context
+is live. An HTTP/1 download, or any transport that reports the cancellation
+through `context.Cause(req.Context())`, is retried as described above.
+
+## Sharing a cache directory
+
+`singleflight` deduplicates inside one cache value. Two Loaders in one program,
+two backtests in two processes, a `bmd prune` in a terminal while a download
+runs: none of them share that group, and all of them may read and write the same
+directory. Since December 2026 they coordinate through one lock per cache entry.
+
+**What is locked.** An entry is an archive, its sidecar and its Parquet. Its lock
+is an OS advisory lock — `flock(2)` on Linux and macOS, `LockFileEx` on Windows —
+on an empty file under the cache root:
+
+```
+cache/
+├── .bmd-locks/spot/klines/BTCUSDT/1h/monthly/BTCUSDT-1h-2024-01.lock
+└── spot/klines/BTCUSDT/1h/monthly/BTCUSDT-1h-2024-01.{zip,zip.CHECKSUM,parquet}
+```
+
+Both kinds of lock belong to the open file, not the process, so two Loaders in
+one process exclude each other exactly as two processes do, and both are
+released by the kernel when the process exits or is killed. Waiting for one is
+cancellable: the library polls a non-blocking attempt between short timer waits
+rather than blocking in the kernel, where no context could reach it.
+
+**Who takes it, and how.**
+
+| Operation | Lock |
+| --- | --- |
+| A load's first look (sidecar + Parquet; a hit returns here) | shared |
+| A rebuild, a download, a repair | exclusive, after looking again |
+| `VerifyCache`, `CacheUsage`, dry-run prune and evict | shared |
+| A deleting prune or eviction, `bmd verify -rm` | exclusive, after looking again |
+
+Every operation releases the lock before it yields a result to an iterator's
+loop body, and a shared holder never upgrades in place: it releases, takes the
+lock exclusively, and checks the entry again, because another writer may have
+got there first. A Loader that queued behind another's fill or repair therefore
+reuses the generation the other published instead of downloading its own.
+
+**The walks discover; the lock decides.** `CacheUsage`, prune, eviction and
+verification find entries by walking the tree, then look at each entry's files
+afresh under its lock. A prune never removes an archive a rebuild is decoding;
+an eviction removes and counts a file published after its walk found the entry;
+`CacheUsage` counts each entry once, wholly before or wholly after a concurrent
+change; and `bmd verify -rm` re-verifies under the exclusive lock, so a report
+made before another process repaired or pruned the entry cannot delete it.
+
+**Lock files are metadata.** They are never deleted — a process that opened one
+a moment before an unlink would lock an inode no longer reachable by name while
+the next process created a fresh one, and each would think it held the only lock.
+They hold no bytes, appear in no `CacheUsage` total or count, and are never
+verified, pruned or evicted; an eviction still removes the data directories it
+empties, because the locks live in their own tree.
+
+**A cache with no lock files.** One written by an older version, or only ever
+read, has none. Readers never create them: a reader that finds no lock file
+reads without a lock, then looks again, and keeps its result only if the lock
+file is still absent. A writer of this version creates the lock file before it
+changes anything and never removes it, so "absent before and after" means no
+such writer ran in between; if one appeared, the result is thrown away and the
+read repeated under a shared lock. This is what lets `bmd cache`, `bmd verify`
+and the dry runs work on a cache mounted read-only. A miss on a key with no lock
+file downloads into a temporary file *before* creating the lock file, so asking
+for a month Binance never published still leaves nothing behind, and checks the
+entry again under the lock before publishing what it staged.
+
+**What it does not cover.**
+
+- Older binaries, and any other program writing into the directory. They take
+  no locks. Readers of this version still re-check a legacy key, but nothing
+  stops an old writer changing files mid-read.
+- Network filesystems. Linux emulates `flock` on NFS with POSIX record locks,
+  which do not exclude two Loaders in the same process. Use a local filesystem.
+- A platform with neither `flock` nor `LockFileEx` (AIX, Plan 9, WebAssembly):
+  reading a cache with no lock files works; anything that must take a lock
+  fails and says so, rather than pretending to lock.
+
+Prune and eviction keep their convention of running while the cache is idle;
+the locks make an overlap safe for this version, not routine.
 
 ## What was left out
 

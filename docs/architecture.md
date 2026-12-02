@@ -171,18 +171,27 @@ about it were decided rather than defaulted.
 is a handle onto a `Transport`, and the `Transport` holds the pool. A client per
 request therefore builds a pool, uses one connection from it and throws it away
 — 100–200 ms of TCP and TLS handshaking before a byte of payload, on every
-archive. `NewHTTPClient` clones `http.DefaultTransport` (keeping proxy support
-and HTTP/2 negotiation, which a hand-built `&http.Transport{}` silently drops)
-and raises `MaxIdleConnsPerHost` from its default of **2** to 64, since every
-request in this library goes to the same host.
+archive. `NewHTTPClient` builds its own `*http.Transport` rather than cloning
+the mutable `http.DefaultTransport` — a protocol handler, TLS hook or dialer
+registered on that global could otherwise return an unrelated cancellation —
+with the proxy taken from the environment, HTTP/2 negotiation switched on
+explicitly (`ForceAttemptHTTP2`), and `MaxIdleConnsPerHost` raised from its
+default of **2** to 64, since every request in this library goes to the same
+host.
 
 It is also the *default*, not merely the recommendation. `NewLister` and
 `NewDownloader` accept a nil client, and defaulting that to `http.DefaultClient`
 would hand anyone who took the documented default a transport keeping two idle
 connections per host — this requirement's own failure, from the constructor
-advertising it. A package-level `sync.OnceValue(NewHTTPClient)` supplies one
-shared client instead, built lazily so that merely importing the package does
-not read the proxy environment and start a dialer. Listing and downloading share
+advertising it. A package-level `sync.OnceValue` supplies one shared client
+instead — `NewHTTPClient`'s, with its transport wrapped in the private
+`ownedTransport` type — built lazily so that merely importing the package does
+not read the proxy environment and start a dialer. The wrapper is how the retry
+loop knows the transport is the library's own: only there does it trust its
+HTTP/2 connection trace to say that a bare `context.Canceled` came from the
+request's own context. With a client from `WithHTTPClient`, an HTTP/2
+cancellation of a shared archive download by its leader reaches the waiting
+callers as the original error and no new shared load starts. Listing and downloading share
 it deliberately: a `Transport` pools per host, so one client keeps separate pools
 for S3 and for `data.binance.vision` rather than mixing them.
 
@@ -416,6 +425,27 @@ the destination directory and is renamed in, so an interrupted run leaves either
 the old file or the new one. A Parquet file truncated by a crash is the failure
 worth naming: its footer is written last, so a torn one is not readable at all —
 but only because nothing wrote it in place.
+
+**One directory can be shared, and every entry has a lock.** `singleflight`
+deduplicates inside one cache value; it knows nothing about a second Loader on
+the same directory or a second process. Each entry — archive, sidecar, Parquet —
+therefore has an OS advisory lock on a file under `<root>/.bmd-locks/`, shared
+for readers and exclusive for writers and deleters, released by the kernel when
+a process dies. Loads, `verify`, `prune`, `evict`, `CacheUsage` and
+`bmd verify -rm` all take it. Lock files are metadata: never counted, never
+deleted. A key with no lock file (a cache written by an older version) is read
+without one and re-checked afterwards. `internal/cachefs` holds the protocol so
+the CLI can share it, and `docs/caching.md`, "Sharing a cache directory", is the
+design.
+
+**Tier 1 is published in an order a crash cannot break, and repaired once.** A
+sidecar naming one hash beside an archive with another would stamp every Parquet
+built from the pair with the wrong hash, so a sidecar that differs from a new
+archive is removed and the removal made durable before the archive is renamed,
+and the new sidecar is published only once the archive's rename is durable. A
+rebuild whose archive no longer decodes *and* no longer hashes to its sidecar
+replaces it from one verified download; an archive that still matches its
+sidecar but will not decode stays a decode error.
 
 ## The REST tail
 
@@ -942,13 +972,16 @@ again, which is what it was always documented to be.
 ├── availability.go   bucket paths, archive names, the archive index
 ├── codec.go          zip → csv → []Kline; CodecVersion lives here
 ├── download.go       archive key → verified bytes; vision errors → sentinels
-├── cache.go          the two tiers, atomic writes, singleflight
+├── cache.go          the two tiers, atomic writes, singleflight, the cache walks
+├── cache_publish.go  load under the entry lock; tier-1 publication and repair
 ├── parquet.go        tier 2: the schema, the footer stamp, the column reader
 ├── restapi.go        the REST tail: pagination, partial-candle policy
 ├── options.go        functional options, Progress, Source
 ├── loader.go         plan/execute/reduce; Fetch / FetchAll / Stream
 │
 ├── internal/
+│   ├── cachefs/      per-entry cache locks, durable renames, ctx-aware hashing
+│   ├── errkind/      cancellation provenance shared across packages
 │   ├── plan/         range → []Chunk (pure; imports only errors, fmt, time)
 │   └── vision/       every HTTP call: one shared client, retries, both hosts
 │       ├── client.go    the process-wide http.Client and its Transport
@@ -964,7 +997,7 @@ again, which is what it was always documented to be.
 │   ├── flags.go      dates → time.Time, shared flags → loader options
 │   ├── download.go   flags → []Request, one symbol at a time, Stream → an encoder
 │   ├── list.go       Loader.Available, rendered
-│   ├── verify.go     Loader.VerifyCache, rendered
+│   ├── verify.go     Loader.VerifyCache, rendered; -rm re-verifies under the lock
 │   ├── cache.go      Loader.CacheUsage, rendered
 │   ├── prune.go      Loader.PruneArchives, rendered
 │   ├── evict.go      Loader.EvictCache, rendered
@@ -1189,8 +1222,9 @@ tier 2 and paying the 62 ms CSV parse on every read instead of 6 ms.
 
 It also saves nothing. The sidecar is 91 bytes and is fetched first regardless,
 and the SHA-256 is computed by an `io.MultiWriter` on a copy that has to happen
-anyway. `ensureArchive` never re-hashes an archive already on disk, so there is
-no expensive re-check to turn off either. Verification stays non-optional, which
+anyway. A load never re-hashes an archive already on disk unless decoding it has
+already failed — the repair check — so there is no expensive re-check on the
+ordinary path to turn off either. Verification stays non-optional, which
 is what requirement 9 and `docs/caching.md` already assumed.
 
 ### The range is closed, and the seams are not
@@ -1903,6 +1937,7 @@ feedback" below.
 | `golang.org/x/sync` | `errgroup` (the two availability listings in parallel; in Stage 7 the loader's error collection and cancellation, with the concurrency bound itself a semaphore so it can span calls), `singleflight` (dedup) | 4 |
 | `github.com/parquet-go/parquet-go` | Tier-2 cache and CLI export; pure Go. Raised the module's floor from Go 1.24.0 to 1.24.9, which it declares from v0.26.0 onward — accepted deliberately as a patch-level bump; see `go.mod` | 5 |
 | `golang.org/x/time` | `rate.Limiter`, the token bucket pacing the REST endpoint | 6 |
+| `golang.org/x/sys` | `flock(2)` and `LockFileEx` for the per-entry cache locks, and Windows' write-through rename, in `internal/cachefs`. Already in the graph through parquet-go; made direct at the same version, so neither the floor nor the graph moved | Review fixes, Dec 2026 |
 | `fortio.org/progressbar` | The spinner in `cmd/bmd/spinner.go` — its redraw and ~100 ms frame timing (`list`, `cache`, `verify`, `prune`, `evict`, and a download's planning phase). Not the download bar, which is hand-rolled; see "Terminal feedback". Zero dependencies of its own, and a `go 1.18` floor, so it adds one line to the graph and does not move ours — the two properties that got a cosmetic dependency past the rule below | 14 |
 
 The module's floor is **Go 1.25.0**, and it has moved twice. parquet-go pushed

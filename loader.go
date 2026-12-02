@@ -1608,14 +1608,27 @@ func (g *gate) wait(ctx context.Context) error {
 // # Two error channels, two meanings
 //
 // The yielded error ends the iteration: the cache directory could not be
-// walked, or ctx was cancelled. A bad *archive* is not that and does not stop
+// walked, an entry's lock could not be taken, or ctx was cancelled. A bad
+// *archive* is not that and does not stop
 // anything, because reporting every bad file is the whole job — it arrives in
 // [CacheEntry.Err] with a nil error beside it. This is the same split
 // [Loader.Stream] uses, and the loop above is the shape both want.
 //
-// Nothing is deleted, downloaded or repaired. What to do about a mismatch is
-// the caller's decision, and the cache heals itself either way: an archive that
-// is removed is downloaded again on the next request for it.
+// Nothing is deleted, downloaded or repaired here. What to do about a mismatch
+// is the caller's decision, and the cache heals itself either way: an archive
+// that is removed is downloaded again on the next request for it, and one that
+// a later rebuild finds no longer decodes and no longer matches its sidecar is
+// replaced from a verified download then (see docs/caching.md).
+//
+// # Sharing the cache
+//
+// Each archive is read under its entry's shared lock, so it is never hashed
+// while another Loader or process of this version is replacing it, and the lock
+// is released before the entry is yielded. A verdict can therefore be out of
+// date by the time the loop body sees it — the cache may be shared — and a
+// caller deleting on it should take the entry's lock and verify again first,
+// which is what `bmd verify -rm` does. A cancelled hash ends the iteration with
+// ctx's error; it is never reported as a [CacheEntry.Err].
 //
 // A cache directory that does not exist yet yields nothing and no error, since
 // that is indistinguishable from a cache with no files in it.
@@ -1639,6 +1652,13 @@ func (l *Loader) VerifyCache(ctx context.Context) iter.Seq2[CacheEntry, error] {
 // [CacheUsage.Prunable]. Nothing is hashed, nothing is decoded and nothing is
 // downloaded, so this is orders of magnitude cheaper than [Loader.VerifyCache],
 // which reads every archive end to end.
+//
+// The empty lock files in the cache root's .bmd-locks directory, which
+// coordinate Loaders and processes sharing the cache, are not counted in any
+// total or file count. Each entry is measured under its own shared lock, so an
+// entry changing while it is measured is counted wholly before or wholly after
+// the change; see [CacheUsage]. If ctx ends — including while waiting for an
+// entry another Loader is writing — the error is returned with no totals.
 //
 // A cache directory that does not exist yet measures zero, with no error: that
 // is indistinguishable from a cache nothing has been written to.
@@ -1691,32 +1711,28 @@ func (l *Loader) CacheUsage(ctx context.Context) (CacheUsage, error) {
 // # Two error channels, two meanings
 //
 // The yielded error ends the iteration: the cache directory could not be walked,
-// or ctx was cancelled. An archive that was *kept* is not that and stops
+// an entry's lock could not be taken, or ctx was cancelled — including part-way
+// through a verdict, which is never reported as a Kept reason. An archive that
+// was *kept* is not that and stops
 // nothing — it arrives in [PruneResult.Kept] with a nil error beside it, because
 // reporting on every archive is the whole job. A keep is not a failure either:
 // the ordinary reason is a parquet that has not been built yet, and the archive
 // is then the only copy of that data on the machine.
 //
-// # It must not run while the same cache is being filled
+// # Running beside other users of the cache
 //
-// This is the one coordination rule on the type, and it is stated here because
-// nothing enforces it. A prune walks and deletes with no lock: not the
-// singleflight group [Loader.Fetch] collapses concurrent reads through — that
-// group deduplicates identical work and would hand a prune somebody else's
-// candles rather than serialise against them — and not a lock file, so a second
-// process running `bmd prune` is outside any guard this one could take.
+// Every cache entry has a lock, shared by every Loader and every process of
+// this version that uses the directory. A prune takes each entry's lock
+// exclusively, looks at the archive, sidecar and parquet as they are then,
+// decides, deletes, and releases the lock before yielding — so it cannot remove
+// an archive a load is rebuilding from, or decide from a parquet a load is
+// about to replace. A dry run decides under a shared lock and writes nothing,
+// not even a lock file, so it works on a cache mounted read-only.
 //
-// What that costs is a race window rather than corruption. The read path
-// establishes that tier 1 is present and then opens it; an archive deleted
-// between those two steps turns a rebuild that would have decoded from disk
-// into "cache: opening BTCUSDT-1h-2024-01.zip: no such file or directory",
-// where a tier 1 that had been absent all along would simply have been
-// downloaded. Nothing is lost and nothing is written wrongly — the call fails
-// and the next one succeeds — but it is a failure a caller did not have to
-// have.
-//
-// So: prune when the Loader is idle, and do not run `bmd prune` against a cache
-// directory a download is writing into.
+// The convention is unchanged, though: prune is maintenance, and the expected
+// way to run it is while the cache is idle. The locks make an overlap safe for
+// this version's Loaders and processes; they do not reach an older binary, or
+// any other program writing into the directory, which take no locks.
 //
 // A cache directory that does not exist yet yields nothing and no error.
 func (l *Loader) PruneArchives(ctx context.Context, opts PruneOptions) iter.Seq2[PruneResult, error] {
@@ -1786,18 +1802,22 @@ func (l *Loader) PruneArchives(ctx context.Context, opts PruneOptions) iter.Seq2
 // # Two error channels, two meanings
 //
 // The yielded error ends the iteration: the options did not validate, the cache
-// directory could not be walked, or ctx was cancelled. A file that could not be
+// directory could not be walked, an entry's lock could not be taken, or ctx was
+// cancelled. A file that could not be
 // deleted is not that and stops nothing — it arrives in [EvictResult.Err] with
 // a nil error beside it, since reporting on every entry is the job.
 //
-// # It must not run while the same cache is being filled
+// # Running beside other users of the cache
 //
-// The same coordination rule [Loader.PruneArchives] carries, and nothing
-// enforces it here either. An entry deleted between a read establishing that
-// its parquet is present and that read opening it turns a cache hit into a
-// "no such file or directory" that the next call would not have. Nothing is
-// written wrongly and nothing is lost that a download cannot replace, but it is
-// a failure a caller did not have to have. Evict when the Loader is idle.
+// The same per-entry locks [Loader.PruneArchives] takes. The walk only finds
+// entries; each one is then locked exclusively, its files listed and measured
+// as they are at that moment — including a file published after the walk found
+// the entry — removed, and unlocked before it is yielded. A dry run lists under
+// a shared lock and writes nothing. The lock files themselves, in the cache
+// root's .bmd-locks directory, are never evicted, and an emptied data directory
+// is still removed. As with a prune, the expected way to run this is while the
+// cache is idle, and nothing coordinates with an older binary or another
+// program writing into the directory.
 //
 // A cache directory that does not exist yet yields nothing and no error.
 func (l *Loader) EvictCache(ctx context.Context, opts EvictOptions) iter.Seq2[EvictResult, error] {

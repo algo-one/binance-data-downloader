@@ -182,6 +182,10 @@ func TestCachePaths(t *testing.T) {
 				archive: filepath.Join(tt.wantDir, tt.wantArchive),
 				sidecar: filepath.Join(tt.wantDir, tt.wantArchive+".CHECKSUM"),
 				parquet: filepath.Join(tt.wantDir, strings.TrimSuffix(tt.wantArchive, ".zip")+".parquet"),
+				// The lock mirrors the entry's place in the tree under the
+				// root's .bmd-locks directory, outside the data directory.
+				lock: filepath.Join(root, ".bmd-locks", mustRel(t, root, tt.wantDir),
+					strings.TrimSuffix(tt.wantArchive, ".zip")+".lock"),
 			}
 
 			if got != want {
@@ -189,6 +193,18 @@ func TestCachePaths(t *testing.T) {
 			}
 		})
 	}
+}
+
+// mustRel is filepath.Rel for a test that knows target is under base.
+func mustRel(t *testing.T, base, target string) string {
+	t.Helper()
+
+	rel, err := filepath.Rel(base, target)
+	if err != nil {
+		t.Fatalf("filepath.Rel(%s, %s): %v", base, target, err)
+	}
+
+	return rel
 }
 
 // TestCacheSecondReadIsOffline is the property the library is built for: the
@@ -385,7 +401,7 @@ func TestCacheRebuildsTierTwo(t *testing.T) {
 			break_: func(t *testing.T, p cachePaths, klines []Kline) {
 				t.Helper()
 
-				sum, err := readSidecar(p.sidecar, p.name)
+				sum, err := readSidecar(t.Context(), p.sidecar, p.name)
 				if err != nil {
 					t.Fatalf("reading the sidecar: %v", err)
 				}
@@ -1122,7 +1138,7 @@ func TestWriteAtomic(t *testing.T) {
 
 		path := filepath.Join(t.TempDir(), "a", "b", "file.txt")
 
-		if err := writeAtomic(path, func(w io.Writer) error {
+		if err := writeAtomic(t.Context(), path, func(w io.Writer) error {
 			_, err := io.WriteString(w, "hello")
 
 			return err
@@ -1162,7 +1178,7 @@ func TestWriteAtomic(t *testing.T) {
 			t.Fatalf("writing: %v", err)
 		}
 
-		if err := writeAtomic(path, func(w io.Writer) error {
+		if err := writeAtomic(t.Context(), path, func(w io.Writer) error {
 			_, err := io.WriteString(w, "new")
 
 			return err
@@ -1189,7 +1205,7 @@ func TestWriteAtomic(t *testing.T) {
 		path := filepath.Join(dir, "file.txt")
 		boom := errors.New("no")
 
-		err := writeAtomic(path, func(w io.Writer) error {
+		err := writeAtomic(t.Context(), path, func(w io.Writer) error {
 			// Some bytes are written before the failure, which is the case
 			// that matters: a write that fails immediately would leave an
 			// empty file rather than a torn one.
@@ -1219,7 +1235,7 @@ func TestWriteAtomic(t *testing.T) {
 		path := filepath.Join(root, "spot", "daily", "klines", "FOOUSDT", "1h", "file.zip")
 		boom := errors.New("404")
 
-		err := writeAtomic(path, func(io.Writer) error { return boom })
+		err := writeAtomic(t.Context(), path, func(io.Writer) error { return boom })
 		if !errors.Is(err, boom) {
 			t.Fatalf("writeAtomic = %v, want the write's own error", err)
 		}
@@ -1244,7 +1260,7 @@ func TestWriteAtomic(t *testing.T) {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "empty.txt")
 
-		if err := writeAtomic(path, func(io.Writer) error { return nil }); err != nil {
+		if err := writeAtomic(t.Context(), path, func(io.Writer) error { return nil }); err != nil {
 			t.Fatalf("writeAtomic: %v", err)
 		}
 
@@ -1270,7 +1286,7 @@ func TestWriteAtomic(t *testing.T) {
 			t.Fatalf("writing: %v", err)
 		}
 
-		if err := writeAtomic(path, func(w io.Writer) error {
+		if err := writeAtomic(t.Context(), path, func(w io.Writer) error {
 			_, _ = io.WriteString(w, "new")
 
 			return errors.New("no")
@@ -1352,7 +1368,7 @@ func TestReadSidecar(t *testing.T) {
 				t.Fatalf("writing: %v", err)
 			}
 
-			got, err := readSidecar(path, tt.wantName)
+			got, err := readSidecar(t.Context(), path, tt.wantName)
 
 			if tt.wantErr {
 				if err == nil {
@@ -1375,7 +1391,7 @@ func TestReadSidecar(t *testing.T) {
 	t.Run("missing", func(t *testing.T) {
 		t.Parallel()
 
-		_, err := readSidecar(filepath.Join(t.TempDir(), "absent.CHECKSUM"), name)
+		_, err := readSidecar(t.Context(), filepath.Join(t.TempDir(), "absent.CHECKSUM"), name)
 		if !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("readSidecar = %v, want an error wrapping fs.ErrNotExist", err)
 		}
@@ -2099,7 +2115,7 @@ func TestPruneKeepsWhatTierTwoCannotReplace(t *testing.T) {
 			break_: func(t *testing.T, p cachePaths, klines []Kline) {
 				t.Helper()
 
-				sum, err := readSidecar(p.sidecar, p.name)
+				sum, err := readSidecar(t.Context(), p.sidecar, p.name)
 				if err != nil {
 					t.Fatalf("reading the sidecar: %v", err)
 				}

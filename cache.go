@@ -2,7 +2,6 @@ package binancedata
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +16,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"github.com/algo-one/binance-data-downloader/internal/cachefs"
 	"github.com/algo-one/binance-data-downloader/internal/errkind"
 	"github.com/algo-one/binance-data-downloader/internal/vision"
 )
@@ -171,6 +171,21 @@ type cache struct {
 	// observe the order and the moment of registration, which nothing else
 	// exposes. Nil in production.
 	testHookRegistered func(key string)
+
+	// testHookStep, when set, is called at the named points of the cache's
+	// file protocol — between discovering a key and locking it, between the
+	// steps of a tier-1 publication — with the path the step concerns. A
+	// non-nil return fails the operation there, as if the step itself had
+	// failed. Tests use it to pause or interleave another cache instance at an
+	// exact point, which is the only way an interleaving across two processes
+	// can be made deterministic. Nil in production. See cacheStep.
+	testHookStep func(step, path string) error
+
+	// testOps, when set, replaces individual durability steps of tier-1
+	// publication so that a test can make exactly one of them fail. Nil in
+	// production, and any nil field inside it means "the real one". See
+	// publishOps.
+	testOps *publishOps
 }
 
 // newCache returns a cache rooted at dir, downloading through dl.
@@ -185,7 +200,7 @@ func newCache(dir string, dl *vision.Downloader) (*cache, error) {
 	}
 
 	if dir == "" {
-		d, err := defaultCacheDir()
+		d, err := cachefs.DefaultDir()
 		if err != nil {
 			return nil, err
 		}
@@ -206,22 +221,12 @@ func newCache(dir string, dl *vision.Downloader) (*cache, error) {
 	return &cache{root: abs, dl: dl}, nil
 }
 
-// defaultCacheDir is where the cache lives when nobody says otherwise:
-// a "bmd" directory inside the operating system's own cache location.
-//
-// os.UserCacheDir is the portable spelling of a place that differs everywhere —
-// ~/Library/Caches on macOS, $XDG_CACHE_HOME or ~/.cache on Linux,
-// %LocalAppData% on Windows. Using it means the cache lands where the platform
-// expects, which matters because these directories are the ones a system knows
-// it may clear: the data here is re-downloadable by definition, and nothing in
-// it should ever be backed up.
+// defaultCacheDir is where the cache lives when nobody says otherwise: a "bmd"
+// directory inside the operating system's own cache location. The rule itself
+// lives in internal/cachefs, because the bmd command needs the same answer to
+// find the cache's lock files; see [cachefs.DefaultDir].
 func defaultCacheDir() (string, error) {
-	base, err := os.UserCacheDir()
-	if err != nil {
-		return "", fmt.Errorf("cache: locating the user cache directory: %w", err)
-	}
-
-	return filepath.Join(base, "bmd"), nil
+	return cachefs.DefaultDir()
 }
 
 // cachePaths is where one archive's three files live.
@@ -237,6 +242,12 @@ type cachePaths struct {
 	archive string
 	sidecar string
 	parquet string
+
+	// lock is the entry's lock file, under the cache root's .bmd-locks tree
+	// rather than beside the three files — see [cachefs.LockDir] for why. It
+	// is metadata, not part of the entry: nothing counts, verifies, prunes or
+	// evicts it, and nothing ever deletes it.
+	lock string
 }
 
 // paths locates ref's three files inside the cache.
@@ -275,12 +286,19 @@ func (c *cache) paths(ref archiveRef) (cachePaths, error) {
 	// the separator is a backslash. The bucket keys in availability.go use
 	// path.Join for the mirror-image reason — URLs are always forward slashes.
 	dir := filepath.Join(c.root, market, dataTypeKlines.String(), ref.Symbol, ref.Interval.String(), ref.Agg.String())
+	stem := strings.TrimSuffix(name, archiveExt)
+
+	lock, err := cachefs.LockPath(c.root, dir, stem)
+	if err != nil {
+		return cachePaths{}, err
+	}
 
 	return cachePaths{
 		name:    name,
 		archive: filepath.Join(dir, name),
 		sidecar: filepath.Join(dir, name+vision.ChecksumSuffix),
-		parquet: filepath.Join(dir, strings.TrimSuffix(name, archiveExt)+parquetExt),
+		parquet: filepath.Join(dir, stem+parquetExt),
+		lock:    lock,
 	}, nil
 }
 
@@ -508,181 +526,8 @@ func (c *cache) klinesWithCompletion(ctx context.Context, loader *Loader, retry 
 	}
 }
 
-// load is the body of one cache lookup, run once per archive by singleflight.
-//
-// The order of what it tries is the design:
-//
-//  1. Read the sidecar for the archive's hash, then read the parquet and check
-//     it against that hash and against [CodecVersion]. This is the steady
-//     state, and it touches neither the archive nor the network.
-//  2. Failing that, make sure tier 1 is present, downloading and verifying it
-//     if it is not.
-//  3. Build tier 2 from tier 1, and return the candles that were decoded on the
-//     way through.
-//
-// Step 1 deliberately does not require the archive to exist. Tier 1 is only
-// needed to build, so a cache whose archives have been pruned to reclaim disk
-// still serves every read that does not need a rebuild.
-func (c *cache) load(ctx context.Context, ref archiveRef, spec decodeSpec, p cachePaths) ([]Kline, error) {
-	var stale error
-
-	// Read once, here, and passed to ensureArchive below. Both steps want the
-	// same ninety-odd bytes, and reading them twice would open, read and parse
-	// the same file twice on every cold path. An unreadable sidecar is reported
-	// as the empty string rather than an error, because at this point it is not
-	// one: no sidecar is the ordinary state of an archive that has never been
-	// fetched, and the only thing either caller does about it is download.
-	sum, err := readSidecar(p.sidecar, p.name)
-	if err != nil {
-		sum = ""
-	}
-
-	if sum != "" {
-		klines, err := readParquetFile(ctx, p.parquet, parquetStamp{SourceFile: p.name, SourceSHA256: sum})
-		err = errkind.MarkContextInterruption(ctx, err)
-		switch {
-		case err == nil:
-			return klines, nil
-
-		case ctx.Err() != nil:
-			// The leader's context has ended. Keep the read error as
-			// classified above and avoid starting a download.
-			return nil, errkind.Interrupted(ctx, err)
-
-		case !errors.Is(err, fs.ErrNotExist):
-			// Worth carrying: "there was a file here and it could not be used"
-			// is the interesting half of a later failure. A file that simply
-			// does not exist yet is not, and is the ordinary first-run case.
-			stale = err
-		}
-	}
-
-	sum, err = c.ensureArchive(ctx, ref, p, sum)
-	if err != nil {
-		return nil, err
-	}
-
-	klines, err := c.build(ctx, spec, p, sum)
-	if err != nil {
-		err = errkind.MarkContextInterruption(ctx, err)
-		if stale != nil {
-			// The discarded read's message is flattened to a string on
-			// purpose. Wrapping it with a second %w would put it in the error
-			// chain, and errors.Is would then answer questions about a file
-			// that is already gone — reporting ErrCorruptArchive, say, for a
-			// failure whose actual cause was a 404.
-			return nil, fmt.Errorf("%w (rebuilt after: %s)", err, stale.Error())
-		}
-
-		return nil, err
-	}
-
-	return klines, nil
-}
-
-// ensureArchive makes sure tier 1 is on disk and returns its published SHA-256.
-//
-// If both files are already there, nothing is downloaded, opened or hashed —
-// the hash comes from the sidecar, which was written only after the bytes it
-// describes were verified against it.
-//
-// The two files are written archive first, sidecar second. The order gives the
-// stronger of the two possible invariants: a sidecar on disk implies the
-// archive beside it, so a crash between the two writes leaves an archive with
-// no sidecar, which the next run treats as absent and downloads again. The
-// reverse order would leave a sidecar vouching for a file that is not there.
-// sum is the hash [load] already read from the sidecar, or "" if there was
-// nothing readable there. A non-empty sum means the sidecar exists and names
-// this archive, so only the archive's own presence is still in question.
-func (c *cache) ensureArchive(ctx context.Context, ref archiveRef, p cachePaths, sum string) (string, error) {
-	if sum != "" {
-		switch _, err := os.Stat(p.archive); {
-		case err == nil:
-			return sum, nil
-
-		case !errors.Is(err, fs.ErrNotExist):
-			// Anything other than "it is not there" is a fault in the
-			// filesystem, not an empty cache slot: a directory that lost
-			// search permission, a network mount returning EIO, a stale NFS
-			// handle. Falling through on one of those would overwrite tier 1 —
-			// which this function's own contract says is never re-downloaded —
-			// on the strength of a question that was never actually answered.
-			return "", fmt.Errorf("cache: %s: %w", p.name, err)
-		}
-	}
-
-	// res carries out of the closure below, which is how a function that hands
-	// its writer to somebody else returns anything about what was written.
-	var res vision.Result
-
-	err := writeAtomic(p.archive, func(w io.Writer) error {
-		var err error
-		res, err = fetchArchive(ctx, c.dl, ref, w)
-
-		return err
-	})
-	if err != nil {
-		return "", err
-	}
-
-	// fetchArchive already compared this hash against Binance's sidecar and
-	// refused to return without a match, so what is written here is a value
-	// this process computed over the bytes on disk rather than one it copied
-	// from a server on trust.
-	err = writeAtomic(p.sidecar, func(w io.Writer) error {
-		_, err := io.WriteString(w, vision.FormatChecksum(res.SHA256, p.name))
-
-		return err
-	})
-	if err != nil {
-		return "", err
-	}
-
-	return res.SHA256, nil
-}
-
-// build decodes tier 1 into tier 2 and returns the candles.
-//
-// The archive is not re-hashed on the way through. That is the same decision as
-// on the read path, for the same reason — verification happens where it is
-// affordable, at download time and on demand — and it has one consequence worth
-// naming: the hash this stamps into the footer is the one the sidecar carries,
-// so bit rot in a stored archive would be inherited by the file built from it
-// rather than caught here. `bmd verify` in Stage 8 is what re-hashes tier 1.
-//
-// A failed build leaves nothing behind: the parquet is written to a temporary
-// file and renamed only after [writeKlines] returns, so a corrupt archive
-// produces an error and no cache entry, and the next run tries again rather
-// than reading a half-built file.
-func (c *cache) build(ctx context.Context, spec decodeSpec, p cachePaths, sum string) ([]Kline, error) {
-	f, err := os.Open(p.archive)
-	if err != nil {
-		return nil, fmt.Errorf("cache: opening %s: %w", p.name, err)
-	}
-
-	defer func() { _ = f.Close() }()
-
-	info, err := f.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("cache: %s: %w", p.name, err)
-	}
-
-	stamp := parquetStamp{SourceFile: p.name, SourceSHA256: sum}
-
-	var klines []Kline
-
-	err = writeAtomic(p.parquet, func(w io.Writer) error {
-		var err error
-		klines, err = writeKlines(ctx, w, decodeArchive(ctx, f, info.Size(), spec), stamp, spec.estimateRows())
-
-		return err
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	return klines, nil
-}
+// load, the tier-1 publication it falls back to, and build live in
+// cache_publish.go, beside the lock protocol they are written against.
 
 // readParquetFile opens a tier-2 file and reads it if it may be used.
 //
@@ -718,37 +563,21 @@ func readParquetFile(ctx context.Context, path string, want parquetStamp) ([]Kli
 // or hand-copied cache directory does — from surfacing later as a checksum
 // failure that sends the reader hunting for corruption that never happened.
 //
-// # Why there is no context here
+// # The context
 //
-// CLAUDE.md asks every function that does I/O to take one first, and this is a
-// deliberate exception rather than an oversight. The rule exists so that work
-// which can block is work a caller can walk away from; a bounded read of 91
-// bytes from a local file cannot block long enough for that to mean anything,
-// and neither os.Open nor io.ReadAll would consult a context if it were passed.
-// A parameter nobody reads advertises a cancellation that does not exist, which
-// is worse than not offering one. [writeAtomic] is the same exception for the
-// same reason.
-func readSidecar(path, wantName string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-
-	defer func() { _ = f.Close() }()
-
-	// The bound and the parse both live in vision, beside the writer of this
-	// same format. The local path and the network path read sidecars from
-	// different sources but have the identical two decisions to make about the
-	// bytes, and one copy of those is the whole point of the shared function.
-	sum, err := vision.ReadChecksum(f, wantName)
-	if err != nil {
-		return "", fmt.Errorf("cache: %s: %w", filepath.Base(path), err)
-	}
-
-	return sum, nil
+// This used to be a stated exception to the CLAUDE.md rule that I/O takes a
+// context first, on the grounds that a 91-byte read cannot block long enough to
+// matter. It takes one now because it is called from inside operations that
+// do have long steps — a verification walk, a prune, a lock wait — and a
+// cancelled operation should not start new file work on its way out, however
+// small. The read itself is bounded, so one check before it is all a context
+// can usefully buy. The body lives in [cachefs.ReadSidecar], which the bmd
+// command's `verify -rm` shares.
+func readSidecar(ctx context.Context, path, wantName string) (string, error) {
+	return cachefs.ReadSidecar(ctx, path, wantName)
 }
 
-// writeAtomic writes a file by writing another one and renaming it.
+// writeAtomic writes a tier-2 file by writing another one and renaming it.
 //
 // # Why not just write the file
 //
@@ -776,22 +605,41 @@ func readSidecar(path, wantName string) (string, error) {
 //
 // The directory tree and the temporary file used to be made first, before the
 // callback ran, which meant every failure that happened before the first byte
-// still left something behind. That is not a rare path: [fetchArchive] asks for
-// the 91-byte sidecar before the archive, so fetching a month Binance never
-// published — an ordinary answer, not an error in the system — created
-// data/spot/daily/klines/FOOUSDT/1h/ and a temporary file inside it purely to
-// learn that there was nothing to put there. Deferring both to the first Write
-// means a write that never starts leaves no trace at all. See [tempFile].
+// still left something behind. Fetching a month Binance never published — an
+// ordinary answer, not an error in the system — created the data directory and
+// a temporary file inside it purely to learn that there was nothing to put
+// there. Deferring both to the first Write means a write that never starts
+// leaves no trace at all. See [tempFile].
 //
-// # No context here either
+// # The context, and where it stops being consulted
 //
-// For the reason given on [readSidecar]. The work inside this function that can
-// actually block — the download, the parquet build — happens in the write
-// callback, and both of those already take a context and already stop when it
-// is cancelled. Sync and Rename are not cancellable at any layer, so a context
-// parameter here would decorate the signature without changing what a caller
-// can do.
-func writeAtomic(path string, write func(io.Writer) error) error {
+// The long work happens in the write callback — the parquet build — which
+// takes its own context. This function looks at ctx once more after the bytes
+// are written and synced, immediately before the rename: that rename is the
+// commit, and a cancelled caller should not publish anything. Once the rename
+// has started the change is made, and the directory sync after it runs to
+// completion; no system call here could be interrupted by a context anyway.
+//
+// # Tier 2 only
+//
+// The directory sync after the rename is best effort here, because a parquet
+// lost to a crash is a rebuild and never a wrong answer. Tier 1 is published by
+// [cache.publishArchive] and [cache.writeSidecar], which use the same
+// temporary-file discipline but require every durability step to succeed.
+func writeAtomic(ctx context.Context, path string, write func(io.Writer) error) error {
+	return writeAtomicWith(ctx, path, write, os.Rename, func(dir string) error {
+		syncDir(dir)
+
+		return nil
+	})
+}
+
+// writeAtomicWith is writeAtomic with the rename and the post-rename sync
+// supplied by the caller, so that tier 1 can make both of them strict.
+func writeAtomicWith(
+	ctx context.Context, path string, write func(io.Writer) error,
+	rename func(oldpath, newpath string) error, afterRename func(dir string) error,
+) error {
 	dir := filepath.Dir(path)
 
 	// The pattern's "*" is where CreateTemp puts its random suffix. The leading
@@ -812,55 +660,30 @@ func writeAtomic(path string, write func(io.Writer) error) error {
 		return err
 	}
 
-	// A write that succeeded without producing a byte still has to produce a
-	// file, or the rename below has nothing to rename and a successful call
-	// would leave no cache entry. Nothing this library writes is legitimately
-	// empty, so this is the guard for a case that should not arise rather than
-	// a path with a use — which is exactly the kind worth handling, since the
-	// alternative is a nil dereference.
-	if err := t.create(); err != nil {
+	tmp, err := t.finish()
+	if err != nil {
 		return err
 	}
 
-	f, tmp := t.f, t.f.Name()
-
-	// Sync asks the operating system to put the bytes on the physical device.
-	// Without it the rename can reach the disk before the data does, so a
-	// crash leaves a correctly named file full of zeroes — the exact failure
-	// this function exists to prevent, arrived at by a different route.
-	if err := f.Sync(); err != nil {
-		return fmt.Errorf("cache: syncing %s: %w", tmp, err)
+	// The last point at which cancellation is honoured. See the note on the
+	// context above.
+	if err := ctx.Err(); err != nil {
+		return errkind.Interrupted(ctx, fmt.Errorf("cache: not publishing %s: %w", filepath.Base(path), err))
 	}
 
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("cache: closing %s: %w", tmp, err)
-	}
-
-	// CreateTemp makes the file readable only by its owner, which is right for
-	// a temporary file and wrong for a cache entry. Chmod rather than a mode on
-	// creation, and so deliberately not umask-filtered — see cacheFilePerm.
-	if err := os.Chmod(tmp, cacheFilePerm); err != nil {
-		return fmt.Errorf("cache: setting permissions on %s: %w", tmp, err)
-	}
-
-	if err := os.Rename(tmp, path); err != nil {
+	if err := rename(tmp, path); err != nil {
 		return fmt.Errorf("cache: renaming %s: %w", tmp, err)
 	}
 
 	renamed = true
 
-	// The file's own bytes were synced above; this syncs the directory entry
-	// that now points at them. They are two separate pieces of state, and only
-	// the second one records that the name exists at all — so without this a
-	// crash just after the rename can come back to a directory that never heard
-	// about it, even though every byte of the file is safely on the platter.
-	//
-	// It matters most for tier 1, where the sidecar is written straight after
-	// the archive: the invariant that a sidecar implies the archive beside it is
-	// only worth as much as the archive's rename is durable.
-	syncDir(dir)
-
-	return nil
+	// The file's own bytes were synced in finish; this syncs the directory
+	// entry that now points at them. They are two separate pieces of state,
+	// and only the second one records that the name exists at all — so
+	// without it a crash just after the rename can come back to a directory
+	// that never heard about it, even though every byte of the file is safely
+	// on the platter.
+	return afterRename(dir)
 }
 
 // tempFile is the destination [writeAtomic] hands to its callback: an io.Writer
@@ -939,19 +762,69 @@ func (t *tempFile) discard() {
 	_ = os.Remove(t.f.Name())
 }
 
+// finish makes the written file ready to rename: synced, closed and readable by
+// everyone. It returns the temporary file's path.
+//
+// A write that succeeded without producing a byte still has to produce a file,
+// or the rename has nothing to rename and a successful call would leave no
+// cache entry. Nothing this library writes is legitimately empty, so the
+// create here is the guard for a case that should not arise rather than a path
+// with a use — which is exactly the kind worth handling, since the alternative
+// is a nil dereference.
+//
+// After finish the file is closed, and discard still removes it: Close on an
+// already-closed file returns an error discard ignores, and the name is still
+// known.
+func (t *tempFile) finish() (string, error) {
+	if err := t.create(); err != nil {
+		return "", err
+	}
+
+	f, tmp := t.f, t.f.Name()
+
+	// Sync asks the operating system to put the bytes on the physical device.
+	// Without it the rename can reach the disk before the data does, so a
+	// crash leaves a correctly named file full of zeroes — the exact failure
+	// atomic writing exists to prevent, arrived at by a different route.
+	if err := f.Sync(); err != nil {
+		return "", fmt.Errorf("cache: syncing %s: %w", tmp, err)
+	}
+
+	// Closed before the rename, which Windows requires: it will not rename a
+	// file that is open.
+	if err := f.Close(); err != nil {
+		return "", fmt.Errorf("cache: closing %s: %w", tmp, err)
+	}
+
+	// CreateTemp makes the file readable only by its owner, which is right for
+	// a temporary file and wrong for a cache entry. Chmod rather than a mode on
+	// creation, and so deliberately not umask-filtered — see cacheFilePerm.
+	if err := os.Chmod(tmp, cacheFilePerm); err != nil {
+		return "", fmt.Errorf("cache: setting permissions on %s: %w", tmp, err)
+	}
+
+	return tmp, nil
+}
+
 // syncDir flushes a directory's own metadata, which is what makes a rename into
-// it survive a crash. It is best effort, and it reports nothing.
+// it survive a crash. It is best effort, and it reports nothing — which makes
+// it right for tier 2 and wrong for tier 1. Tier 1 uses the checked steps in
+// internal/cachefs; see [cache.publishArchive].
 //
 // # Why every error here is dropped
 //
-// Because by the time this runs the write has already succeeded by every
+// Because by the time this runs a tier-2 write has already succeeded by every
 // measure the caller has: the rename returned, and the file is readable now by
 // this process and any other. What is still in question is only whether that
 // fact survives a power loss in the next few milliseconds — and the answer when
-// it does not is a cache miss, not a wrong answer. The next run finds the
-// archive absent and downloads it, or finds the parquet absent and rebuilds it.
-// Both tiers are re-derivable by construction, and that is the property that
-// makes a failure here not worth failing a completed write over.
+// it does not is a missing parquet, which is rebuilt from tier 1, not a wrong
+// answer.
+//
+// Tier 1 is different, and is why this used to be wrong there. A sidecar names
+// the hash every parquet built beside it is stamped with, so a crash that
+// brings back an *old* sidecar beside a *new* archive makes the next build
+// stamp new rows with an old hash. Publication there must fail rather than
+// carry on when durability cannot be confirmed.
 //
 // It is also not portable. Syncing a directory is a POSIX idea: Windows will
 // not open a directory handle this way at all, and some filesystems answer with
@@ -1048,23 +921,47 @@ type CacheEntry struct {
 // that uses it, and a scan here would only repeat work that already happens.
 // Tier 1 is the tier nothing re-reads, which is why it is the tier this walks.
 //
+// # Cancellation never becomes a verdict
+//
+// A hash stopped by ctx is not a digest, and comparing a partial digest with the
+// sidecar would report a healthy archive as corrupt — which `bmd verify -rm`
+// would then delete. So a cancelled hash, sidecar read or lock wait ends the
+// iteration through the yielded error and never appears in [CacheEntry.Err].
+//
+// # Locking
+//
+// Each archive is read under its entry's shared lock, and the lock is released
+// before the entry is yielded. Holding it across the yield would hand the
+// consumer's loop body — which may be `bmd verify -rm` asking for the same
+// entry exclusively — a lock it cannot get. An archive that was pruned or
+// evicted between the walk finding it and the lock being taken is no longer
+// there to verify, and is skipped.
+//
 // An empty cache yields nothing and no error. So does a cache directory that
 // was never created, since a cache with no files in it is exactly what that is.
 func (c *cache) verify(ctx context.Context) iter.Seq2[CacheEntry, error] {
 	return func(yield func(CacheEntry, error) bool) {
 		root := c.root
 
-		// The walk itself — including the per-file cancellation check, which
-		// matters most here of the three callers: hashing is the expensive
-		// part, and a cancelled caller should not wait out one more 93 MB
-		// archive — lives in walkCacheFiles. See it for why a missing cache
-		// root is not an error.
-		err := walkCacheFiles(ctx, root, func(path string, d fs.DirEntry) error {
+		// The walk itself — and the cancellation check between files — lives in
+		// walkCacheFiles. See it for why a missing cache root is not an error.
+		err := walkCacheFiles(ctx, root, func(path string, _ fs.DirEntry) error {
 			if filepath.Ext(path) != archiveExt {
 				return nil
 			}
 
-			entry := verifyArchive(path, d)
+			if err := c.step(stepVerifyDiscovery, path); err != nil {
+				return err
+			}
+
+			entry, ok, err := c.verifyArchive(ctx, path)
+			if err != nil {
+				return err
+			}
+
+			if !ok {
+				return nil
+			}
 
 			if !yield(entry, nil) {
 				// The consumer broke out of the range loop. fs.SkipAll ends
@@ -1081,21 +978,90 @@ func (c *cache) verify(ctx context.Context) iter.Seq2[CacheEntry, error] {
 	}
 }
 
-// verifyArchive re-hashes one archive and compares it with its sidecar.
+// entryKey is one cache entry as a walk finds it: the directory its files
+// share and the stem they share. It is the unit the per-entry lock protects.
+type entryKey struct {
+	dir  string
+	stem string
+}
+
+// keyOf returns the entry a cache file belongs to, and false for a file that
+// is not one of an entry's three.
+func keyOf(path string) (entryKey, bool) {
+	stem, ok := entryStem(filepath.Base(path))
+	if !ok {
+		return entryKey{}, false
+	}
+
+	return entryKey{dir: filepath.Dir(path), stem: stem}, true
+}
+
+func (k entryKey) archive() string { return filepath.Join(k.dir, k.stem+archiveExt) }
+func (k entryKey) sidecar() string { return k.archive() + vision.ChecksumSuffix }
+func (k entryKey) parquet() string { return filepath.Join(k.dir, k.stem+parquetExt) }
+
+// lockPath is the entry's lock file. See [cachefs.LockPath].
+func (c *cache) lockPath(k entryKey) (string, error) {
+	return cachefs.LockPath(c.root, k.dir, k.stem)
+}
+
+// verifyArchive re-hashes one archive against its sidecar, under the entry's
+// shared lock, and reports false if the archive is no longer there.
 //
-// Every failure lands in the returned entry rather than being returned, because
-// this function's caller is a walk that must not stop for a bad file.
-func verifyArchive(path string, d fs.DirEntry) CacheEntry {
+// Every per-archive failure lands in the returned entry, because this
+// function's caller is a walk that must not stop for a bad file. The returned
+// error is reserved for what must stop it: the context, or a lock that could
+// not be taken.
+func (c *cache) verifyArchive(ctx context.Context, path string) (CacheEntry, bool, error) {
+	k, _ := keyOf(path)
+
+	lock, err := c.lockPath(k)
+	if err != nil {
+		return CacheEntry{}, false, err
+	}
+
+	var (
+		entry CacheEntry
+		found bool
+	)
+
+	err = c.readShared(ctx, lock, func() error {
+		var err error
+
+		entry, found, err = verifyArchive(ctx, path)
+
+		return err
+	})
+	if err != nil {
+		return CacheEntry{}, false, err
+	}
+
+	return entry, found, nil
+}
+
+// verifyArchive re-hashes one archive and compares it with its sidecar. The
+// caller holds whatever lock the protocol asks for.
+//
+// found is false when the archive is not there at all. The error is non-nil
+// only when ctx ended; see the note on cancellation in [cache.verify].
+func verifyArchive(ctx context.Context, path string) (entry CacheEntry, found bool, err error) {
 	// Both paths are filled in before anything can fail, so every return below
 	// — including the ones that never get as far as opening the sidecar —
 	// describes a whole cache entry rather than half of one.
-	entry := CacheEntry{Path: path, Sidecar: path + vision.ChecksumSuffix}
+	entry = CacheEntry{Path: path, Sidecar: path + vision.ChecksumSuffix}
 
-	info, err := d.Info()
-	if err != nil {
+	// Lstat, as the DirEntry the walk used to hand over did: a symlink is
+	// described rather than followed.
+	info, err := os.Lstat(path)
+
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return CacheEntry{}, false, nil
+
+	case err != nil:
 		entry.Err = err
 
-		return entry
+		return entry, true, nil
 	}
 
 	entry.Size = info.Size()
@@ -1104,18 +1070,26 @@ func verifyArchive(path string, d fs.DirEntry) CacheEntry {
 	// 93 MB, so a cache entry missing its sidecar costs one open instead of a
 	// full hash to diagnose. readSidecar also checks that the sidecar names
 	// this archive, which catches a file copied out of the wrong directory.
-	want, err := readSidecar(entry.Sidecar, filepath.Base(path))
+	want, err := readSidecar(ctx, entry.Sidecar, filepath.Base(path))
 	if err != nil {
+		if ctx.Err() != nil {
+			return CacheEntry{}, false, errkind.Interrupted(ctx, err)
+		}
+
 		entry.Err = err
 
-		return entry
+		return entry, true, nil
 	}
 
-	sum, err := hashFile(path)
+	sum, err := hashFile(ctx, path)
 	if err != nil {
+		if ctx.Err() != nil {
+			return CacheEntry{}, false, errkind.Interrupted(ctx, err)
+		}
+
 		entry.Err = err
 
-		return entry
+		return entry, true, nil
 	}
 
 	if sum != want {
@@ -1123,31 +1097,17 @@ func verifyArchive(path string, d fs.DirEntry) CacheEntry {
 			filepath.Base(path), sum, want, ErrChecksum)
 	}
 
-	return entry
+	return entry, true, nil
 }
 
 // hashFile returns the SHA-256 of a file's contents, in lowercase hex.
 //
-// io.Copy into the hash rather than os.ReadFile into memory: an archive can be
-// 93 MB, and there is no reason for any of it to be resident at once. io.Copy
-// reuses a 32 KB buffer, and sha256.New's Write is what consumes it.
-func hashFile(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-
-	defer func() { _ = f.Close() }()
-
-	h := sha256.New()
-
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-
-	// %x on a byte slice is lowercase hex, which is the case Binance publishes
-	// its sidecars in and the case ReadChecksum normalises to.
-	return fmt.Sprintf("%x", h.Sum(nil)), nil
+// It reads in bounded pieces and checks ctx between them, so a cancelled
+// `bmd verify` stops within a piece rather than at the end of a 93 MB archive,
+// and it never returns the digest of a partial read. The body lives in
+// [cachefs.HashFile], which `bmd verify -rm` shares.
+func hashFile(ctx context.Context, path string) (string, error) {
+	return cachefs.HashFile(ctx, path)
 }
 
 // ---------------------------------------------------------------------------
@@ -1160,6 +1120,22 @@ func hashFile(path string) (string, error) {
 // they sum to [CacheUsage.Total]. Prunable is not one of them: it is a subset of
 // Archives, counted again because it is the number a caller deciding whether to
 // prune actually wants.
+//
+// One directory is not counted at all: .bmd-locks, directly under the root,
+// which holds the empty lock files that coordinate Loaders and processes
+// sharing the cache. They are metadata rather than cached data — they hold no
+// bytes, are never deleted, and appear in no total, count, verification, prune
+// or eviction. See docs/caching.md, "Sharing a cache directory".
+//
+// # A coherent sample per entry
+//
+// The cache may be in use while it is measured. Each entry's archive, sidecar
+// and parquet are measured together, under that entry's shared lock, at the
+// moment the walk first meets one of them — so an entry being repaired,
+// refetched or pruned is counted wholly before or wholly after the change,
+// never half of each. Prunable is decided in the same look. Entries are not
+// all sampled at one instant, though: the totals describe each entry at the
+// time it was reached.
 type CacheUsage struct {
 	// Root is the directory these numbers describe, absolute.
 	Root string
@@ -1527,7 +1503,7 @@ func (c *cache) evict(ctx context.Context, opts EvictOptions) iter.Seq2[EvictRes
 				return nil // an ancestor of the leaves; keep descending
 			}
 
-			if !c.evictDir(*leaf, filter, opts.DryRun, yield) {
+			if !c.evictDir(ctx, *leaf, filter, opts.DryRun, yield) {
 				stopped = true
 
 				return fs.SkipAll
@@ -1579,8 +1555,10 @@ func (c *cache) leafDir(path string, filter evictFilter) (*evictLeaf, bool) {
 	case 1:
 		// The market segment. Every value marketPath can produce is accepted
 		// rather than enumerated here, because "spot" is the only one today and
-		// a futures tree would be evictable the moment it existed.
-		return nil, true
+		// a futures tree would be evictable the moment it existed. The one
+		// name refused is the lock tree: lock files are never evicted, and
+		// never deleted at all — see cachefs.LockDir.
+		return nil, parts[0] != cachefs.LockDir
 
 	case 2:
 		// The data type. Only klines are written, and a directory named
@@ -1639,9 +1617,16 @@ func parseAggregation(name string) (aggregation, bool) {
 }
 
 // evictDir evicts the entries of one leaf directory, reporting each through
-// yield. It returns false when the consumer stopped iterating.
+// yield. It returns false when iteration is over — the consumer stopped, or an
+// error that ends the operation (the context, a lock) has been yielded.
+//
+// The ReadDir here only *discovers* entries and decides which the filter
+// selects, from their names. What an entry consists of is looked at again
+// under its lock, in evictEntry, so a file published after this listing — an
+// archive refetched into a pruned entry, say — is measured and removed with
+// the rest of its entry rather than left behind.
 func (c *cache) evictDir(
-	leaf evictLeaf, filter evictFilter, dryRun bool, yield func(EvictResult, error) bool,
+	ctx context.Context, leaf evictLeaf, filter evictFilter, dryRun bool, yield func(EvictResult, error) bool,
 ) bool {
 	entries, err := os.ReadDir(leaf.dir)
 	if err != nil {
@@ -1653,7 +1638,7 @@ func (c *cache) evictDir(
 	// oldest first without a sort. The same property the S3 listing relies on.
 	var (
 		stems []string
-		files = make(map[string][]fs.DirEntry, len(entries))
+		seen  = make(map[string]bool, len(entries))
 	)
 
 	for _, entry := range entries {
@@ -1666,11 +1651,10 @@ func (c *cache) evictDir(
 			continue // not one of ours; see the note on evict
 		}
 
-		if _, seen := files[stem]; !seen {
+		if !seen[stem] {
+			seen[stem] = true
 			stems = append(stems, stem)
 		}
-
-		files[stem] = append(files[stem], entry)
 	}
 
 	evicted := 0
@@ -1688,7 +1672,19 @@ func (c *cache) evictDir(
 			continue
 		}
 
-		result := c.evictEntry(leaf, stem, period, files[stem], dryRun)
+		if err := c.step(stepEvictKey, filepath.Join(leaf.dir, stem)); err != nil {
+			yield(EvictResult{}, err)
+
+			return false
+		}
+
+		result, err := c.evictEntry(ctx, leaf, stem, period, dryRun)
+		if err != nil {
+			yield(EvictResult{}, fmt.Errorf("cache: evicting %s: %w", stem, err))
+
+			return false
+		}
+
 		if result.Removed {
 			evicted++
 		}
@@ -1759,60 +1755,91 @@ func selectedByBefore(period time.Time, agg aggregation, before time.Time) bool 
 	return !end.After(before)
 }
 
-// evictEntry deletes one entry's files, or measures them for a dry run.
+// evictEntry deletes one entry's files, or measures them for a dry run, under
+// the entry's lock.
+//
+// The files are enumerated here, under the lock, rather than taken from the
+// directory listing that discovered the entry: between that listing and this
+// lock another Loader may have refetched a pruned archive or rebuilt a parquet,
+// and an eviction that removed only the files it had listed would leave those
+// behind — and report a size that was never what it freed. A deleting
+// eviction holds the lock exclusively from the look to the last unlink; a dry
+// run looks under the read-only protocol and changes nothing, so it creates no
+// lock file on a cache that has none.
 func (c *cache) evictEntry(
-	leaf evictLeaf, stem string, period time.Time, entries []fs.DirEntry, dryRun bool,
-) EvictResult {
-	result := EvictResult{
-		Name:     stem,
-		Symbol:   leaf.symbol,
-		Interval: leaf.interval,
-		Period:   period,
+	ctx context.Context, leaf evictLeaf, stem string, period time.Time, dryRun bool,
+) (EvictResult, error) {
+	k := entryKey{dir: leaf.dir, stem: stem}
+
+	lock, err := c.lockPath(k)
+	if err != nil {
+		return EvictResult{}, err
 	}
 
-	// The three names an entry can have, in the order cache.paths lists them,
-	// so a report reads tier 1, its sidecar, then tier 2. Only the ones ReadDir
-	// actually saw are included — a pruned entry has no archive, and saying it
-	// had one would misreport what was reclaimed.
-	present := make(map[string]fs.DirEntry, len(entries))
-	for _, entry := range entries {
-		present[entry.Name()] = entry
-	}
+	var result EvictResult
 
-	for _, name := range []string{stem + archiveExt, stem + archiveExt + vision.ChecksumSuffix, stem + parquetExt} {
-		entry, ok := present[name]
-		if !ok {
-			continue
+	// enumerate lists the entry's files as they are now, in the order
+	// cache.paths lists them — tier 1, its sidecar, then tier 2 — and adds up
+	// their sizes. Only the ones that exist are included: a pruned entry has
+	// no archive, and saying it had one would misreport what was reclaimed.
+	enumerate := func() error {
+		result = EvictResult{Name: stem, Symbol: leaf.symbol, Interval: leaf.interval, Period: period}
+
+		for _, path := range []string{k.archive(), k.sidecar(), k.parquet()} {
+			size, err := lstatSize(path)
+			if err != nil {
+				return err
+			}
+
+			if size < 0 {
+				continue
+			}
+
+			result.Files = append(result.Files, path)
+			result.Size += size
 		}
 
-		result.Files = append(result.Files, filepath.Join(leaf.dir, name))
-
-		if info, err := entry.Info(); err == nil {
-			result.Size += info.Size()
-		}
-		// A file that vanished between ReadDir and now contributes no bytes and
-		// is still listed: the removal below treats an absent file as removed,
-		// so the entry is gone either way and the size is the only casualty.
+		return nil
 	}
 
-	if dryRun || len(result.Files) == 0 {
-		return result
+	if dryRun {
+		if err := c.readShared(ctx, lock, enumerate); err != nil {
+			return EvictResult{}, err
+		}
+
+		return result, nil
+	}
+
+	lk, err := cachefs.Exclusive(ctx, lock)
+	if err != nil {
+		return EvictResult{}, err
+	}
+
+	defer lk.Release()
+
+	if err := enumerate(); err != nil {
+		return EvictResult{}, err
+	}
+
+	if len(result.Files) == 0 {
+		return result, nil
 	}
 
 	for _, file := range result.Files {
-		// ErrNotExist is success. Something else removing the file first is
-		// indistinguishable from this call removing it, and the caller's
-		// question — "is this entry out of the cache" — is answered yes.
+		// ErrNotExist is success. Something that does not take the lock
+		// removing the file first is indistinguishable from this call removing
+		// it, and the caller's question — "is this entry out of the cache" —
+		// is answered yes.
 		if err := os.Remove(file); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			result.Err = err
 
-			return result
+			return result, nil
 		}
 	}
 
 	result.Removed = true
 
-	return result
+	return result, nil
 }
 
 // removeEmptyDirs deletes dir and the ancestors its removal empties, stopping
@@ -1835,10 +1862,57 @@ func (c *cache) removeEmptyDirs(dir string) {
 // per archive against the full hash `bmd verify` pays, and it is what makes the
 // report answer the question it is run to answer rather than merely reciting
 // sizes.
+//
+// # The walk discovers keys; the lock measures them
+//
+// The walk is only how entries are found. The first time it meets any of an
+// entry's three files, the entry is measured as a whole under its shared lock:
+// archive, sidecar and parquet, as they are at that moment, and Prunable from
+// the same look. Later files of an already-measured entry are skipped. So an
+// entry whose archive a prune removed after the walk listed the directory is
+// counted with no archive and nothing reclaimable, and one a repair replaced
+// is counted at its new size — never at a mixture of the two.
+//
+// Files that belong to no entry — a stranded temporary file, something a
+// person put there — are counted under Other at the moment the walk meets
+// them, as they always were. Lock files are not counted at all.
+//
+// Cancellation anywhere — a lock wait, the Prunable check — returns the
+// context's error and no totals: a report that stopped part-way is not a
+// smaller cache.
 func (c *cache) usage(ctx context.Context) (CacheUsage, error) {
 	usage := CacheUsage{Root: c.root}
+	seen := make(map[entryKey]bool)
 
 	err := walkCacheFiles(ctx, c.root, func(path string, d fs.DirEntry) error {
+		if k, ok := keyOf(path); ok {
+			if seen[k] {
+				return nil
+			}
+
+			seen[k] = true
+
+			if err := c.step(stepUsageKey, path); err != nil {
+				return err
+			}
+
+			m, err := c.measureEntry(ctx, k)
+			if err != nil {
+				return err
+			}
+
+			usage.Archives += m.Archives
+			usage.ArchiveCount += m.ArchiveCount
+			usage.Sidecars += m.Sidecars
+			usage.SidecarCount += m.SidecarCount
+			usage.Parquet += m.Parquet
+			usage.ParquetCount += m.ParquetCount
+			usage.Prunable += m.Prunable
+			usage.PrunableCount += m.PrunableCount
+
+			return nil
+		}
+
 		info, err := d.Info()
 		if err != nil {
 			// WalkDir hands back a DirEntry that has not been stat'd, so this
@@ -1860,37 +1934,19 @@ func (c *cache) usage(ctx context.Context) (CacheUsage, error) {
 			return err
 		}
 
-		size := info.Size()
-
-		// The sidecar arm is first as a matter of order rather than of
-		// necessity. Under Binance's naming a sidecar is the whole archive name
-		// with a suffix appended — BTCUSDT-1h-2024-01.zip.CHECKSUM — so its
-		// filepath.Ext is ".CHECKSUM", the archive arm below would not claim it
-		// either way, and the arms are in fact disjoint. Putting it first is
-		// what keeps that true without this switch having to depend on a naming
-		// rule that belongs to Binance and not to us.
-		switch {
-		case strings.HasSuffix(path, vision.ChecksumSuffix):
-			usage.Sidecars += size
+		// Not one of an entry's three names. A sidecar-suffixed file that does
+		// not name a .zip is still counted as a sidecar, as it always was:
+		// the classification by suffix belongs to Binance's naming, not to
+		// whether this library would have written that exact name.
+		if strings.HasSuffix(path, vision.ChecksumSuffix) {
+			usage.Sidecars += info.Size()
 			usage.SidecarCount++
 
-		case filepath.Ext(path) == archiveExt:
-			usage.Archives += size
-			usage.ArchiveCount++
-
-			if archivePrunable(path) == nil {
-				usage.Prunable += size
-				usage.PrunableCount++
-			}
-
-		case filepath.Ext(path) == parquetExt:
-			usage.Parquet += size
-			usage.ParquetCount++
-
-		default:
-			usage.Other += size
-			usage.OtherCount++
+			return nil
 		}
+
+		usage.Other += info.Size()
+		usage.OtherCount++
 
 		return nil
 	})
@@ -1899,6 +1955,92 @@ func (c *cache) usage(ctx context.Context) (CacheUsage, error) {
 	}
 
 	return usage, nil
+}
+
+// measureEntry counts one entry's files and decides whether its archive is
+// prunable, all under one shared read of the entry.
+func (c *cache) measureEntry(ctx context.Context, k entryKey) (CacheUsage, error) {
+	lock, err := c.lockPath(k)
+	if err != nil {
+		return CacheUsage{}, err
+	}
+
+	var m CacheUsage
+
+	err = c.readShared(ctx, lock, func() error {
+		m = CacheUsage{}
+
+		archive, err := lstatSize(k.archive())
+		if err != nil {
+			return err
+		}
+
+		sidecar, err := lstatSize(k.sidecar())
+		if err != nil {
+			return err
+		}
+
+		parquet, err := lstatSize(k.parquet())
+		if err != nil {
+			return err
+		}
+
+		if archive >= 0 {
+			m.Archives, m.ArchiveCount = archive, 1
+		}
+
+		if sidecar >= 0 {
+			m.Sidecars, m.SidecarCount = sidecar, 1
+		}
+
+		if parquet >= 0 {
+			m.Parquet, m.ParquetCount = parquet, 1
+		}
+
+		// Prunable from the same look: the archive that was just measured,
+		// against the sidecar and parquet that were just measured beside it.
+		if archive < 0 {
+			return nil
+		}
+
+		if err := c.step(stepUsagePrunable, k.archive()); err != nil {
+			return err
+		}
+
+		kept := archivePrunable(ctx, k.archive())
+		if ctx.Err() != nil {
+			return errkind.Interrupted(ctx, fmt.Errorf("cache: deciding whether %s is prunable: %w",
+				filepath.Base(k.archive()), ctx.Err()))
+		}
+
+		if kept == nil {
+			m.Prunable, m.PrunableCount = archive, 1
+		}
+
+		return nil
+	})
+	if err != nil {
+		return CacheUsage{}, err
+	}
+
+	return m, nil
+}
+
+// lstatSize returns the size of the file at path, or -1 if nothing is there.
+// Any other failure to look is an error: see the note in [cache.usage].
+func lstatSize(path string) (int64, error) {
+	info, err := os.Lstat(path)
+
+	switch {
+	case err == nil:
+		return info.Size(), nil
+
+	case errors.Is(err, fs.ErrNotExist):
+		return -1, nil
+
+	default:
+		return 0, err
+	}
 }
 
 // prune deletes tier-1 archives that tier 2 no longer needs, yielding one
@@ -1920,6 +2062,19 @@ func (c *cache) usage(ctx context.Context) (CacheUsage, error) {
 // the sidecar and the parquet and touches neither the archive nor the network,
 // and this deletes nothing that step 1 was not already answering from.
 //
+// # Under the entry's lock
+//
+// The walk only discovers archives. A deleting prune then takes the entry's
+// lock exclusively, looks at the archive, sidecar and parquet as they are now,
+// decides, deletes, and releases the lock before yielding — so it never
+// removes an archive a load is decoding from, and never decides from a parquet
+// a repair is about to replace. A dry run reaches the same verdict under a
+// shared lock and changes nothing; on a cache that has never had a lock file
+// it creates none, so it works on a cache mounted read-only.
+//
+// An archive that is gone by the time its lock is held — pruned or evicted by
+// somebody else — is skipped rather than reported.
+//
 // # What it costs
 //
 // A future one. Tier 1 is what a rebuild is built from, so a pruned cache pays
@@ -1930,13 +2085,14 @@ func (c *cache) usage(ctx context.Context) (CacheUsage, error) {
 //
 // # Two error channels, as everywhere else here
 //
-// The yielded error ends the iteration: the root could not be walked, or ctx was
-// cancelled. An archive that was kept is not that and stops nothing — it arrives
-// in [PruneResult.Kept] with a nil error beside it, because reporting on every
-// archive is the whole job.
+// The yielded error ends the iteration: the root could not be walked, a lock
+// could not be taken, or ctx was cancelled — including in the middle of a
+// verdict, which is never reported as a Kept reason. An archive that was kept
+// is not that and stops nothing — it arrives in [PruneResult.Kept] with a nil
+// error beside it, because reporting on every archive is the whole job.
 func (c *cache) prune(ctx context.Context, opts PruneOptions) iter.Seq2[PruneResult, error] {
 	return func(yield func(PruneResult, error) bool) {
-		err := walkCacheFiles(ctx, c.root, func(path string, d fs.DirEntry) error {
+		err := walkCacheFiles(ctx, c.root, func(path string, _ fs.DirEntry) error {
 			// Extension alone, and no second test for the sidecar suffix. A
 			// sidecar is named <archive>.CHECKSUM, so its filepath.Ext is
 			// ".CHECKSUM" and this arm has already excluded it — a HasSuffix
@@ -1946,30 +2102,17 @@ func (c *cache) prune(ctx context.Context, opts PruneOptions) iter.Seq2[PruneRes
 				return nil
 			}
 
-			result := PruneResult{Path: path}
-
-			// Size is read before the verdict so that a kept archive still
-			// reports what it is occupying. A caller explaining why a prune
-			// freed nothing needs that number as much as the freed one.
-			info, err := d.Info()
-			if err != nil {
-				result.Kept = err
-			} else {
-				result.Size = info.Size()
-				result.Kept = archivePrunable(path)
+			if err := c.step(stepPruneKey, path); err != nil {
+				return err
 			}
 
-			if result.Kept == nil && !opts.DryRun {
-				// Only the archive. The sidecar stays because tier 2 is
-				// validated against the hash in it, and the parquet stays
-				// because it is the whole point — see cachePaths for the three
-				// files and CacheUsage.Sidecars for what deleting the wrong one
-				// would cost.
-				if err := os.Remove(path); err != nil {
-					result.Err = err
-				} else {
-					result.Removed = true
-				}
+			result, ok, err := c.pruneArchive(ctx, path, opts.DryRun)
+			if err != nil {
+				return err
+			}
+
+			if !ok {
+				return nil
 			}
 
 			if !yield(result, nil) {
@@ -1984,6 +2127,87 @@ func (c *cache) prune(ctx context.Context, opts PruneOptions) iter.Seq2[PruneRes
 	}
 }
 
+// pruneArchive reaches the verdict on one archive and, unless dryRun, acts on
+// it, under the entry's lock. ok is false when the archive is no longer there.
+func (c *cache) pruneArchive(ctx context.Context, path string, dryRun bool) (PruneResult, bool, error) {
+	k, _ := keyOf(path)
+
+	lock, err := c.lockPath(k)
+	if err != nil {
+		return PruneResult{}, false, err
+	}
+
+	var (
+		result PruneResult
+		ok     bool
+	)
+
+	// consider is the verdict, shared by both branches so a dry run and a
+	// real run cannot disagree about it.
+	consider := func() error {
+		result, ok = PruneResult{Path: path}, false
+
+		// Size is read before the verdict so that a kept archive still
+		// reports what it is occupying. A caller explaining why a prune
+		// freed nothing needs that number as much as the freed one.
+		info, err := os.Lstat(path)
+
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return nil
+
+		case err != nil:
+			result.Kept, ok = err, true
+
+			return nil
+		}
+
+		result.Size = info.Size()
+		result.Kept = archivePrunable(ctx, path)
+		ok = true
+
+		if ctx.Err() != nil {
+			return errkind.Interrupted(ctx, fmt.Errorf("cache: deciding whether %s is prunable: %w",
+				filepath.Base(path), ctx.Err()))
+		}
+
+		return nil
+	}
+
+	if dryRun {
+		if err := c.readShared(ctx, lock, consider); err != nil {
+			return PruneResult{}, false, err
+		}
+
+		return result, ok, nil
+	}
+
+	lk, err := cachefs.Exclusive(ctx, lock)
+	if err != nil {
+		return PruneResult{}, false, err
+	}
+
+	defer lk.Release()
+
+	if err := consider(); err != nil {
+		return PruneResult{}, false, err
+	}
+
+	if ok && result.Kept == nil {
+		// Only the archive. The sidecar stays because tier 2 is validated
+		// against the hash in it, and the parquet stays because it is the
+		// whole point — see cachePaths for the three files and
+		// CacheUsage.Sidecars for what deleting the wrong one would cost.
+		if err := os.Remove(path); err != nil {
+			result.Err = err
+		} else {
+			result.Removed = true
+		}
+	}
+
+	return result, ok, nil
+}
+
 // archivePrunable reports whether the archive at this path may be deleted,
 // returning nil when it may and the reason it may not otherwise.
 //
@@ -1994,36 +2218,27 @@ func (c *cache) prune(ctx context.Context, opts PruneOptions) iter.Seq2[PruneRes
 // these three names from one stem, and this rebuilds the same two from the same
 // stem.
 //
-// # Why there is no context here
+// # The context
 //
-// The same deliberate exception [readSidecar] and [writeAtomic] carry, and it
-// is worth stating rather than leaving to be noticed, because this one does
-// more I/O than either: a sidecar read, then an open, a stat and a footer read
-// through [checkParquetFile].
-//
-// A context would still buy nothing. Every one of those calls is an os.File
-// operation, and the os package consults no context — passing one here would
-// advertise a cancellation that could not be honoured in the middle of a read,
-// which is worse than not offering one. The cancellation that a caller can
-// actually observe is already there and is at the right granularity:
-// [walkCacheFiles] checks ctx.Err before every file, so a cancelled `bmd cache`
-// stops at the next archive rather than after all hundred thousand.
-//
-// What would change this is tier 2 growing a reader that takes a context. If
-// that happens, this takes one first.
-func archivePrunable(archive string) error {
+// This used to be a stated exception to the rule that I/O takes a context. It
+// takes one now because it runs inside a walk and under a lock, and a
+// cancelled caller must neither start new file work nor have its cancellation
+// read back as a verdict. The callers check ctx after it returns, so a reason
+// that is really a cancellation is never reported as one.
+func archivePrunable(ctx context.Context, archive string) error {
 	name := filepath.Base(archive)
 
 	// The sidecar first, and not only because it is smaller. Its hash is half
 	// of what the parquet is checked against, so there is no verdict to reach
 	// without it — an archive whose sidecar is missing or unreadable is one
 	// whose tier 2 cannot be validated at all, and therefore one to keep.
-	sum, err := readSidecar(archive+vision.ChecksumSuffix, name)
+	sum, err := readSidecar(ctx, archive+vision.ChecksumSuffix, name)
 	if err != nil {
 		return err
 	}
 
 	return checkParquetFile(
+		ctx,
 		strings.TrimSuffix(archive, archiveExt)+parquetExt,
 		parquetStamp{SourceFile: name, SourceSHA256: sum},
 	)
@@ -2032,7 +2247,14 @@ func archivePrunable(archive string) error {
 // checkParquetFile is [checkParquet] against a path, and the footer-only sibling
 // of [readParquetFile]: same open, same stat, same reason for needing the size,
 // and it stops before the first row.
-func checkParquetFile(path string, want parquetStamp) error {
+//
+// The footer read is bounded — one seek to the end of the file — so ctx is
+// checked once, before the file is opened.
+func checkParquetFile(ctx context.Context, path string, want parquetStamp) error {
+	if err := ctx.Err(); err != nil {
+		return errkind.Interrupted(ctx, fmt.Errorf("cache: checking %s: %w", filepath.Base(path), err))
+	}
+
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -2055,6 +2277,9 @@ func checkParquetFile(path string, want parquetStamp) error {
 // get it there: WalkDir reports its own errors through the callback, a cache
 // root that has never been created is an empty cache rather than a fault, and a
 // cancelled caller should not wait out the rest of the tree.
+//
+// The lock tree, [cachefs.LockDir], is skipped whole: lock files are metadata,
+// and no walk counts, verifies or deletes them.
 //
 // WalkDir over Walk, as everywhere here: it hands back an fs.DirEntry and does
 // not stat what it passes, so a caller that only wants archives pays one syscall
@@ -2088,6 +2313,8 @@ func walkCacheFiles(ctx context.Context, root string, fn func(path string, d fs.
 		return err
 	}
 
+	locks := filepath.Join(root, cachefs.LockDir)
+
 	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			// A directory that vanished under us, or one we cannot read.
@@ -2098,6 +2325,10 @@ func walkCacheFiles(ctx context.Context, root string, fn func(path string, d fs.
 		}
 
 		if d.IsDir() {
+			if path == locks {
+				return fs.SkipDir
+			}
+
 			return nil
 		}
 

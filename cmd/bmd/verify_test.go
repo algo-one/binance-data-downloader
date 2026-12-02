@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -145,11 +147,16 @@ func TestVerifyRemovesFailedArchives(t *testing.T) {
 	sidecar := archive + ".CHECKSUM"
 	derived := filepath.Join(dir, "BTCUSDT-1h-2024-01-15.parquet")
 
-	for _, path := range []string{archive, sidecar, derived} {
+	for _, path := range []string{archive, derived} {
 		if err := os.WriteFile(path, []byte("contents"), 0o644); err != nil {
 			t.Fatalf("seeding %s: %v", path, err)
 		}
 	}
+
+	// A well-formed sidecar naming a hash the archive does not have: -rm
+	// re-verifies under the entry's lock before deleting, so the failure has
+	// to be real on disk and not only in the fake's report.
+	writeSidecar(t, sidecar, strings.Repeat("ab", 32))
 
 	f := &fakeLoader{entries: []binancedata.CacheEntry{{
 		Path:    archive,
@@ -161,7 +168,9 @@ func TestVerifyRemovesFailedArchives(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 
-	if err := run(t.Context(), []string{"verify", "-rm"}, &stdout, &stderr); err == nil {
+	// -cache-dir names the root the entry sits under, which is where -rm finds
+	// the entry's lock.
+	if err := run(t.Context(), []string{"verify", "-cache-dir", dir, "-rm"}, &stdout, &stderr); err == nil {
 		t.Fatal("run returned nil; -rm does not make a failed archive a success")
 	}
 
@@ -278,7 +287,7 @@ func TestVerifyRemovesAHalfWrittenEntry(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 
-	if err := run(t.Context(), []string{"verify", "-rm"}, &stdout, &stderr); err == nil {
+	if err := run(t.Context(), []string{"verify", "-cache-dir", dir, "-rm"}, &stdout, &stderr); err == nil {
 		t.Fatal("run returned nil; a failed archive is still a failure")
 	}
 
@@ -290,6 +299,120 @@ func TestVerifyRemovesAHalfWrittenEntry(t *testing.T) {
 	// that was not there — that absence is why the entry was reported at all.
 	if strings.Contains(stdout.String(), "not removed") {
 		t.Errorf("stdout = %q, want the half-written entry removed", stdout.String())
+	}
+}
+
+// writeSidecar writes a sidecar in Binance's format naming sum, for the archive
+// whose path is the sidecar's without its suffix.
+func writeSidecar(t *testing.T, sidecar, sum string) {
+	t.Helper()
+
+	name := strings.TrimSuffix(filepath.Base(sidecar), ".CHECKSUM")
+	if err := os.WriteFile(sidecar, []byte(sum+"  "+name), 0o644); err != nil {
+		t.Fatalf("writing %s: %v", sidecar, err)
+	}
+}
+
+// sha256Hex is the hash -rm re-verifies against.
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+
+	return hex.EncodeToString(sum[:])
+}
+
+// TestVerifyRmRechecksBeforeDeleting is the stale-report case. Verification
+// releases each entry's lock before the result reaches the loop that acts on
+// it, and a shared cache can change in between: another process repairs the
+// archive, or prunes it. A -rm that deleted on the old verdict would remove a
+// healthy archive in the first case and, in the second, the sidecar a pruned
+// entry's parquet is validated against — turning a working cache entry into a
+// download. Both must survive, and the command must say why it kept them.
+func TestVerifyRmRechecksBeforeDeleting(t *testing.T) {
+	tests := []struct {
+		name string
+
+		// seed builds what is on disk *now*, after the stale report.
+		seed func(t *testing.T, archive, sidecar, parquet string)
+
+		// survivors must all still exist afterwards.
+		survivors func(archive, sidecar, parquet string) []string
+
+		wantKept string
+	}{
+		{
+			name: "replaced with a healthy archive since the report",
+			seed: func(t *testing.T, archive, sidecar, parquet string) {
+				t.Helper()
+
+				body := []byte("healthy archive bytes")
+				if err := os.WriteFile(archive, body, 0o644); err != nil {
+					t.Fatal(err)
+				}
+
+				writeSidecar(t, sidecar, sha256Hex(body))
+			},
+			survivors: func(archive, sidecar, _ string) []string { return []string{archive, sidecar} },
+			wantKept:  "matches its checksum now",
+		},
+		{
+			name: "pruned since the report",
+			seed: func(t *testing.T, _, sidecar, parquet string) {
+				t.Helper()
+
+				writeSidecar(t, sidecar, strings.Repeat("cd", 32))
+
+				if err := os.WriteFile(parquet, []byte("tier two"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+			survivors: func(_, sidecar, parquet string) []string { return []string{sidecar, parquet} },
+			wantKept:  "archive is gone",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			leaf := filepath.Join(dir, "spot", "klines", "BTCUSDT", "1h", "daily")
+
+			if err := os.MkdirAll(leaf, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			archive := filepath.Join(leaf, "BTCUSDT-1h-2024-01-15.zip")
+			sidecar := archive + ".CHECKSUM"
+			parquet := filepath.Join(leaf, "BTCUSDT-1h-2024-01-15.parquet")
+
+			tt.seed(t, archive, sidecar, parquet)
+
+			// The report is from before the change: a checksum failure.
+			f := &fakeLoader{entries: []binancedata.CacheEntry{{
+				Path:    archive,
+				Sidecar: sidecar,
+				Size:    8,
+				Err:     fmt.Errorf("mismatch: %w", binancedata.ErrChecksum),
+			}}}
+			f.install(t)
+
+			var stdout, stderr bytes.Buffer
+
+			_ = run(t.Context(), []string{"verify", "-cache-dir", dir, "-rm"}, &stdout, &stderr)
+
+			for _, path := range tt.survivors(archive, sidecar, parquet) {
+				if _, err := os.Stat(path); err != nil {
+					t.Errorf("%s was deleted on a stale report: %v", filepath.Base(path), err)
+				}
+			}
+
+			if strings.Contains(stdout.String(), "removed ") {
+				t.Errorf("stdout = %q, want nothing removed", stdout.String())
+			}
+
+			if !strings.Contains(stdout.String(), "not removed: BTCUSDT-1h-2024-01-15.zip") ||
+				!strings.Contains(stdout.String(), tt.wantKept) {
+				t.Errorf("stdout = %q, want it to say the entry was kept because %q", stdout.String(), tt.wantKept)
+			}
+		})
 	}
 }
 

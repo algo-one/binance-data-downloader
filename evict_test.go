@@ -21,6 +21,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/algo-one/binance-data-downloader/internal/cachefs"
 )
 
 // The three files of a seeded entry, and their sizes. Distinct sizes so that a
@@ -108,6 +110,11 @@ func collectEvict(t *testing.T, c *cache, opts EvictOptions) ([]EvictResult, err
 // Directories are excluded, so an emptied tree reads as no files even while the
 // directories are still there — which is why removeEmptyDirs has a test of its
 // own below.
+//
+// The lock tree is excluded too. Lock files are the cache's coordination
+// metadata, not entries: an eviction takes them and by design never deletes
+// them (see cachefs.LockDir), so they are not part of what these tests count.
+// lockFiles lists them for the tests that care.
 func treeFiles(t *testing.T, root string) []string {
 	t.Helper()
 
@@ -119,6 +126,10 @@ func treeFiles(t *testing.T, root string) []string {
 		}
 
 		if d.IsDir() {
+			if path == filepath.Join(root, cachefs.LockDir) {
+				return fs.SkipDir
+			}
+
 			return nil
 		}
 
@@ -599,8 +610,13 @@ func TestEvictRemovesTheDirectoriesItEmpties(t *testing.T) {
 		t.Fatalf("ReadDir: %v", err)
 	}
 
-	if len(entries) != 0 {
-		t.Errorf("the cache root still holds %d entries, want an empty tree", len(entries))
+	// Nothing but the lock tree, which is metadata the eviction used and never
+	// deletes: removing a lock file another process may hold open is the race
+	// cachefs.Lock describes.
+	for _, entry := range entries {
+		if entry.Name() != cachefs.LockDir {
+			t.Errorf("the cache root still holds %s, want an empty tree apart from %s", entry.Name(), cachefs.LockDir)
+		}
 	}
 
 	// The root itself stays. A caller may have pointed the cache at a directory
