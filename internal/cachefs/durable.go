@@ -18,12 +18,14 @@ import (
 // or before an unlink, even though the call returned success. The fix on POSIX
 // is to fsync the directory itself, which is what [SyncDir] does.
 //
-// # The three functions the cache calls
+// # The functions the cache calls
 //
 //   - [Rename] moves a finished temporary file onto its final name.
 //   - [SyncAfterRename] returns only once that rename is durable.
 //   - [SyncBarrier] returns only once every earlier change to the directory —
 //     in particular a sidecar unlink — is durable, before anything is renamed.
+//   - [Remove] deletes a file; on Windows the deletion is itself durable, which
+//     is how that platform satisfies the barrier.
 //
 // They are separate so that a test can fail each one on its own, and so that
 // Windows, which reaches the same guarantees by a different route, can supply

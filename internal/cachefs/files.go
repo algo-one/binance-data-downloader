@@ -223,7 +223,10 @@ func RemoveFailed(ctx context.Context, root, archive, sidecar string) (Removal, 
 		// Absent counts as removed: the lock is held, so nothing this
 		// protocol coordinates with can have deleted it, and something that
 		// does not take the lock deleting it first leaves the same result.
-		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		//
+		// Remove rather than os.Remove: on Windows it is the form whose
+		// result survives a crash, which a later republication relies on.
+		if err := Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return out, err
 		}
 

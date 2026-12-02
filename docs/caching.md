@@ -382,10 +382,14 @@ a stale or missing Parquet.
 
 "Durable" uses `fsync` on the directory on Linux and macOS. Windows cannot sync a
 directory; its renames use `MoveFileEx` with `MOVEFILE_WRITE_THROUGH`, which is
-documented not to return until the move is on disk, but it has no way to make an
-unlink durable on demand. So on Windows the branch that must invalidate a sidecar
-fails before it touches the old archive, and says why; cold fills and the
-matching-sidecar branch work as everywhere else.
+documented not to return until the move is on disk. It has no durable delete, so
+on Windows the cache removes a sidecar by renaming it to a `.tmp-removed`
+sibling with that same write-through move and then deleting the sibling. Once the
+rename returns the sidecar's name is gone even after a crash, which is all steps
+1 and 2 need, so the barrier is a no-op there and every branch, including the
+ones that invalidate or find an absent sidecar, works as on Linux and macOS. A
+crash between the rename and the delete can leave the `.tmp-removed` file behind;
+it is junk like any interrupted temporary file and does not affect the entry.
 
 ### Repairing a damaged archive
 

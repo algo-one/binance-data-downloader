@@ -50,7 +50,8 @@ import (
 // rename is durable; barrier confirms that earlier changes to a directory (an
 // unlink) are durable before anything is renamed into it; remove unlinks a
 // file. Production uses the internal/cachefs versions, which on Windows reach
-// the same guarantees by a different route or refuse.
+// the same guarantees by a different route: the removal itself is a
+// write-through rename, so the barrier has nothing left to wait for.
 type publishOps struct {
 	rename      func(oldpath, newpath string) error
 	afterRename func(dir string) error
@@ -65,7 +66,7 @@ func (c *cache) ops() publishOps {
 		rename:      cachefs.Rename,
 		afterRename: cachefs.SyncAfterRename,
 		barrier:     cachefs.SyncBarrier,
-		remove:      os.Remove,
+		remove:      cachefs.Remove,
 	}
 
 	if t := c.testOps; t != nil {
@@ -536,7 +537,7 @@ func (c *cache) stage(ctx context.Context, ref archiveRef, p cachePaths) (*stage
 // before the archive changes:
 //
 //  1. Unlink the sidecar, then a barrier: return only once the unlink is on
-//     disk. If either fails, stop. The old archive has not been touched.
+//     disk. On Windows the unlink is itself durable and the barrier is a no-op. If either fails, stop. The old archive has not been touched.
 //  2. Rename the archive into place, and confirm the rename is durable. If
 //     either fails, stop. The sidecar stays absent, which the next load reads
 //     as half an entry and downloads again.

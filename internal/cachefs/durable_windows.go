@@ -3,8 +3,9 @@
 package cachefs
 
 import (
-	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 
 	"golang.org/x/sys/windows"
 )
@@ -41,15 +42,43 @@ func SyncAfterRename(string) error {
 	return nil
 }
 
-// SyncBarrier reports that Windows cannot make an earlier unlink durable on
-// demand.
+// Remove deletes path so that the deletion is on disk when it returns.
 //
-// There is no directory flush and no write-through delete, so the guarantee the
-// barrier exists for — an invalidated sidecar cannot reappear beside a new
-// archive after a crash — is not one this platform can give. Returning an error
-// makes the cache stop before it touches the old archive, which is the plan's
-// "fail safely before unsupported changed-digest publication": the entry is
-// left as it was, and a cold fill, which needs no barrier, still works.
-func SyncBarrier(dir string) error {
-	return fmt.Errorf("cache: making changes to %s durable: %w", dir, errors.ErrUnsupported)
+// There is no directory flush and no write-through delete on Windows, but a
+// rename can be made durable, so the removal is done as one: path is renamed to
+// a sibling tombstone with [Rename], whose MOVEFILE_WRITE_THROUGH does not
+// return until the move is on disk, and the tombstone is then deleted. Once
+// Rename returns, the name path no longer exists even after a crash, which is
+// the whole guarantee the cache needs from a removal. Deleting the tombstone
+// afterwards is ordinary housekeeping: a crash before it finishes leaves a
+// stray ".tmp-removed" file, which the cache already treats as the leftover of
+// an interrupted write, and nothing can resurrect path itself.
+//
+// The tombstone's name is fixed rather than unique. Callers hold the entry's
+// exclusive lock, so nobody else is removing the same path, and
+// MOVEFILE_REPLACE_EXISTING overwrites a tombstone an earlier crash left.
+//
+// A path that does not exist returns an error matching [fs.ErrNotExist], as
+// os.Remove does.
+func Remove(path string) error {
+	tomb := filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".tmp-removed")
+
+	if err := Rename(path, tomb); err != nil {
+		return err
+	}
+
+	// The removal that matters is already durable. A tombstone that cannot be
+	// deleted now is junk, not a stale generation, so the error is dropped on
+	// purpose.
+	_ = os.Remove(tomb)
+
+	return nil
+}
+
+// SyncBarrier has nothing left to do on Windows. The barrier exists so that an
+// earlier unlink cannot be undone by a crash; every removal the cache makes
+// before a changed-digest publication goes through [Remove], which is durable
+// by itself, so there is no pending change for a barrier to wait on.
+func SyncBarrier(string) error {
+	return nil
 }
