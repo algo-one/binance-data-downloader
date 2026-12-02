@@ -321,7 +321,12 @@ func writeRows(
 	// decoding. What this catches is the case where the last row arrived just
 	// as the caller gave up, and it costs one atomic load per file.
 	if err := ctx.Err(); err != nil {
-		return rows, errkind.Interrupted(ctx, err)
+		// Only the cache caller needs private provenance for singleflight.
+		// Public exports retain the original context error chain.
+		if collect != nil {
+			return rows, errkind.Interrupted(ctx, err)
+		}
+		return rows, err
 	}
 
 	return rows, nil

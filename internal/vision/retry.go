@@ -2,12 +2,16 @@ package vision
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"math"
 	"math/rand/v2"
 	"net/http"
+	"net/http/httptrace"
+	"net/url"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/algo-one/binance-data-downloader/internal/errkind"
@@ -364,17 +368,6 @@ func (p Policy) wait(ctx context.Context, d time.Duration) error {
 // so this is free; the check below states the requirement rather than assuming
 // it, because a future POST with a one-shot body would otherwise be retried as
 // an empty request and fail in a way that looks like a server bug.
-type originTransportAdapter struct {
-	base     http.RoundTripper
-	original context.Context
-}
-
-// RoundTrip observes the context after the client has applied its timeout.
-func (t originTransportAdapter) RoundTrip(req *http.Request) (*http.Response, error) {
-	ctx := errkind.TransportContext(t.original, req.Context())
-	return t.base.RoundTrip(req.WithContext(ctx))
-}
-
 func doWithRetry(ctx context.Context, client *http.Client, req *http.Request, p Policy) (*http.Response, error) {
 	p = p.withDefaults()
 
@@ -399,7 +392,19 @@ func doWithRetry(ctx context.Context, client *http.Client, req *http.Request, p 
 		// and connection headers), and a request that has been through one
 		// round trip is not documented to be reusable. Cloning also re-binds
 		// the context, which costs nothing here since it is the same one.
-		attemptReq := req.Clone(ctx)
+		attemptCtx := ctx
+		var http2 atomic.Bool
+		transport := client.Transport
+		if transport == nil {
+			transport = http.DefaultTransport
+		}
+		if _, standard := transport.(*http.Transport); standard && errkind.IsRequestContext(ctx) {
+			attemptCtx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+				conn, ok := info.Conn.(*tls.Conn)
+				http2.Store(ok && conn.ConnectionState().NegotiatedProtocol == "h2")
+			}})
+		}
+		attemptReq := req.Clone(attemptCtx)
 
 		// Clone is a deep copy of everything *except* the body: it copies the
 		// Body field, which is an io.ReadCloser, so both requests hold the same
@@ -424,18 +429,7 @@ func doWithRetry(ctx context.Context, client *http.Client, req *http.Request, p 
 			attemptReq.Body = body
 		}
 
-		// net/http may derive another context for Client.Timeout. Observe the
-		// context the transport reads, while retaining the client's settings and
-		// the underlying shared connection pool.
-		requestClient := client
-		if errkind.IsRequestContext(ctx) && client.Timeout > 0 && client.Transport != nil {
-			if _, standard := client.Transport.(*http.Transport); !standard {
-				copyClient := *client
-				copyClient.Transport = originTransportAdapter{base: client.Transport, original: ctx}
-				requestClient = &copyClient
-			}
-		}
-		resp, err := requestClient.Do(attemptReq)
+		resp, err := client.Do(attemptReq)
 
 		// The REST policy sees the response first, before anything below can
 		// drain it or decide to try again. See Policy.Observe.
@@ -447,7 +441,17 @@ func doWithRetry(ctx context.Context, client *http.Client, req *http.Request, p 
 		case err != nil:
 			// An ended context stops retries, but it may have ended after an
 			// independent HTTP timeout. Preserve the failed attempt's cause.
-			if errkind.ContextStatus(ctx) != nil {
+			if ctx.Err() != nil {
+				// The standard HTTP/2 transport returns bare Canceled here,
+				// unlike transports that preserve the request cause.
+				if http2.Load() {
+					if urlErr, ok := err.(*url.Error); ok { //nolint:errorlint // Only the client’s direct wrapper is trusted.
+						marked := errkind.MarkHTTP2Cancellation(ctx, urlErr.Err)
+						if errkind.IsContextInterruption(marked) {
+							return nil, errkind.Interrupted(ctx, err)
+						}
+					}
+				}
 				return nil, errkind.MarkContextInterruption(ctx, err)
 			}
 
@@ -487,7 +491,7 @@ func doWithRetry(ctx context.Context, client *http.Client, req *http.Request, p 
 		}
 
 		if err := p.wait(ctx, delay); err != nil {
-			return nil, errkind.MarkContextInterruption(ctx, err)
+			return nil, errkind.Interrupted(ctx, err)
 		}
 	}
 }

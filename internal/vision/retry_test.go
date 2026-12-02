@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/algo-one/binance-data-downloader/internal/errkind"
 )
 
 // testPolicy is the production retry policy with the waiting taken out.
@@ -847,5 +849,101 @@ func TestRetriesReuseOneConnection(t *testing.T) {
 	// Four attempts over one connection. Without the drain this is 4.
 	if got := conns.Load(); got != 1 {
 		t.Errorf("opened %d connections for 4 attempts, want 1", got)
+	}
+}
+
+// cancelRequestTransport models older transports that key cancellation by the
+// exact request pointer passed to RoundTrip.
+type cancelRequestTransport struct {
+	mu      sync.Mutex
+	request *http.Request
+	done    chan struct{}
+}
+
+func (tr *cancelRequestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	tr.mu.Lock()
+	tr.request = req
+	tr.mu.Unlock()
+	<-tr.done
+	return nil, context.Canceled
+}
+
+func (tr *cancelRequestTransport) CancelRequest(req *http.Request) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if req == tr.request {
+		close(tr.done)
+	}
+}
+
+func TestArchiveClientTimeoutCancelRequest(t *testing.T) {
+	for _, tc := range []struct{ name string }{{"request identity"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := &cancelRequestTransport{done: make(chan struct{})}
+			client := &http.Client{Transport: tr, Timeout: 20 * time.Millisecond}
+			ctx, cancel := errkind.RequestContext(t.Context())
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://example.invalid", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := make(chan error, 1)
+			go func() {
+				resp, err := doWithRetry(ctx, client, req, Policy{MaxAttempts: 1})
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+				result <- err
+			}()
+			select {
+			case err := <-result:
+				if err == nil {
+					t.Fatal("expected timeout")
+				}
+			case <-time.After(time.Second):
+				// Unblock the test even if the transport hook was lost.
+				tr.mu.Lock()
+				close(tr.done)
+				tr.mu.Unlock()
+				t.Fatal("client timeout did not cancel the transport")
+			}
+		})
+	}
+}
+
+func TestHTTP2BodyCancellationOrigin(t *testing.T) {
+	for _, tc := range []struct{ name string }{{"standard HTTP2 body"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+			}))
+			srv.EnableHTTP2 = true
+			srv.StartTLS()
+			defer srv.Close()
+			parent, stop := context.WithCancel(t.Context())
+			defer stop()
+			ctx, release := errkind.RequestContext(parent)
+			defer release()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := srv.Client()
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if resp.ProtoMajor != 2 {
+				t.Fatalf("got %s", resp.Proto)
+			}
+			stop()
+			_, err = io.ReadAll(resp.Body)
+			if !errkind.IsContextInterruption(markBodyInterruption(ctx, client, resp, err)) {
+				t.Fatalf("body cancellation not marked: %v", err)
+			}
+		})
 	}
 }

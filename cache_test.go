@@ -825,7 +825,11 @@ func TestCacheRetriesHTTPInterruptedByLeader(t *testing.T) {
 	tests := []struct {
 		name  string
 		cause error
+		http2 bool
+		body  bool
 	}{
+		{name: "HTTP2 request cancellation", http2: true},
+		{name: "HTTP2 body cancellation", http2: true, body: true},
 		{name: "ordinary cancellation"},
 		{name: "custom cause", cause: errors.New("leader stopped early")},
 		{name: "non-comparable cause", cause: nonComparableError{"leader stopped early"}},
@@ -838,14 +842,24 @@ func TestCacheRetriesHTTPInterruptedByLeader(t *testing.T) {
 			defer cancel()
 			var calls atomic.Int64
 			requested := make(chan struct{}, 1)
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if calls.Add(1) == 1 {
+					if tt.body {
+						w.WriteHeader(http.StatusOK)
+						w.(http.Flusher).Flush()
+					}
 					requested <- struct{}{}
 					<-r.Context().Done()
 					return
 				}
 				http.NotFound(w, r)
 			}))
+			if tt.http2 {
+				srv.EnableHTTP2 = true
+				srv.StartTLS()
+			} else {
+				srv.Start()
+			}
 			defer srv.Close()
 			c, err := newCache(t.TempDir(), vision.NewDownloader(srv.URL, srv.Client(), fastPolicy()))
 			if err != nil {
@@ -2333,10 +2347,14 @@ func (tr *originTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	close(tr.started)
 	if tr.joined {
 		<-req.Context().Done()
-		return nil, errors.Join(req.Context().Err(), errors.New("transport diagnostic"))
+		return nil, errors.Join(context.Cause(req.Context()), errors.New("transport diagnostic"))
 	}
 	<-tr.release
 	if tr.genericCanceled {
+		if tr.cleanupRead {
+			<-req.Context().Done()
+			_ = req.Context().Err()
+		}
 		return nil, errors.Join(context.Canceled, errOriginDiagnostic)
 	}
 	if tr.independentJoined {
@@ -2356,7 +2374,7 @@ func TestCacheTransportCancellationOrigin(t *testing.T) {
 		cleanupRead       bool
 		genericCanceled   bool
 		clientTimeout     bool
-	}{{"joined leader cancellation", true, false, false, false, false}, {"joined cancellation with client timeout", true, false, false, false, true}, {"independent deadline", false, false, false, false, false}, {"independent canceled with diagnostic", false, false, false, true, false}, {"independent joined cancellation", false, true, false, false, false}, {"independent joined cancellation with cleanup read", false, true, true, false, false}} {
+	}{{"joined leader cancellation", true, false, false, false, false}, {"joined cancellation with client timeout", true, false, false, false, true}, {"independent deadline", false, false, false, false, false}, {"independent canceled with diagnostic", false, false, false, true, false}, {"independent canceled cleanup with client timeout", false, false, true, true, true}, {"independent joined cancellation", false, true, false, false, false}, {"independent joined cancellation with cleanup read", false, true, true, false, false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
@@ -2388,7 +2406,7 @@ func TestCacheTransportCancellationOrigin(t *testing.T) {
 			waiter := make(chan error, 1)
 			go func() { _, err := c.klines(ctx, testRef(), testSpec()); waiter <- err }()
 			awaitCacheEvent(t, ctx, registered)
-			if tc.joined {
+			if tc.joined || tc.clientTimeout {
 				stop()
 			} else {
 				awaitCacheEvent(t, ctx, leaderCtx.Done())

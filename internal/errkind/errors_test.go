@@ -32,7 +32,7 @@ func TestRequestCancellationOrigin(t *testing.T) {
 			if tc.independent {
 				failure = fmt.Errorf("transport: %w", context.DeadlineExceeded)
 			} else {
-				failure = errors.Join(ctx.Err(), diagnostic)
+				failure = errors.Join(context.Cause(ctx), diagnostic)
 			}
 			got := MarkContextInterruption(ctx, failure)
 			if IsContextInterruption(got) == tc.independent {

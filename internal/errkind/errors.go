@@ -4,9 +4,7 @@ package errkind
 import (
 	"context"
 	"errors"
-	"net"
 	"reflect"
-	"sync/atomic"
 	"time"
 )
 
@@ -40,7 +38,7 @@ func MarkContextInterruption(ctx context.Context, err error) error {
 	if IsContextInterruption(err) {
 		return err
 	}
-	status := ContextStatus(ctx)
+	status := ctx.Err()
 	if status == nil {
 		return err
 	}
@@ -70,12 +68,9 @@ func MarkContextInterruption(ctx context.Context, err error) error {
 		}
 		return contains(errors.Unwrap(current))
 	}
-	request, isRequest := ctx.(*requestContext)
-	independentTimeout := errors.Is(err, context.DeadlineExceeded) || containsTimeout(err)
-	// A private cause wins even when another timeout is joined to it. The
-	// sentinel fallback is weaker: cleanup can read Err after an independent
-	// timeout, so it cannot override a timeout in the returned error.
-	if contains(err) || (isRequest && request.observed.Load() && !independentTimeout && errors.Is(status, context.Canceled) && containsStatus(err, status)) {
+	// Only the private cause establishes that the transport failed because of
+	// this request. Reading Err during cleanup is not evidence of origin.
+	if contains(err) {
 		if parent, ok := ctx.Value(requestParentKey{}).(context.Context); ok {
 			return &contextInterruptionError{error: err, status: parent.Err(), cause: context.Cause(parent)}
 		}
@@ -85,24 +80,24 @@ func MarkContextInterruption(ctx context.Context, err error) error {
 	return err
 }
 
-// containsTimeout inspects every branch: url.Error itself implements net.Error,
-// so errors.As alone can hide a timeout nested in a joined transport error.
-func containsTimeout(err error) bool {
-	if err == nil {
-		return false
+// IsRequestContext reports whether private archive cancellation tracking is active.
+func IsRequestContext(ctx context.Context) bool {
+	_, ok := ctx.(*requestContext)
+	return ok
+}
+
+// MarkHTTP2Cancellation handles the standard HTTP/2 transport's canonical
+// cancellation error, which loses the request's private cancellation cause.
+// Callers must first establish that the error came from that transport.
+func MarkHTTP2Cancellation(ctx context.Context, err error) error {
+	request, ok := ctx.(*requestContext)
+	if !ok || err != context.Canceled { //nolint:errorlint // Only the exact standard transport sentinel establishes origin.
+		return err
 	}
-	var timeout net.Error
-	if errors.As(err, &timeout) && timeout.Timeout() {
-		return true
+	if _, ok := context.Cause(request.Context).(*requestCancellationError); !ok { //nolint:errorlint // The private cause itself must be present.
+		return err
 	}
-	if many, ok := err.(interface{ Unwrap() []error }); ok {
-		for _, child := range many.Unwrap() {
-			if containsTimeout(child) {
-				return true
-			}
-		}
-	}
-	return containsTimeout(errors.Unwrap(err))
+	return Interrupted(ctx, err)
 }
 
 // IsContextInterruption reports an error marked at the failing operation.
@@ -117,62 +112,11 @@ type requestParentKey struct{}
 type requestCancellationError struct{ status error }
 type requestContext struct {
 	context.Context
-	parent   context.Context
-	observed atomic.Bool
+	parent context.Context
 }
 
 // Deadline exposes the parent deadline without letting it cancel the child directly.
 func (c *requestContext) Deadline() (time.Time, bool) { return c.parent.Deadline() }
-
-// Err records a canceled status actually read from this request by its consumer.
-// The status remains the standard sentinel; only the observation is private.
-func (c *requestContext) Err() error {
-	err := c.Context.Err()
-	if err != nil {
-		c.observed.Store(true)
-	}
-	return err
-}
-
-// ContextStatus checks status without making the classifier its own evidence.
-func ContextStatus(ctx context.Context) error {
-	if request, ok := ctx.(*requestContext); ok {
-		return request.Context.Err()
-	}
-	return ctx.Err()
-}
-
-// IsRequestContext reports whether archive request origin tracking is active.
-func IsRequestContext(ctx context.Context) bool {
-	_, ok := ctx.(*requestContext)
-	return ok
-}
-
-// TransportContext tracks status reads on the context net/http actually gives
-// the transport, which can be a child made for Client.Timeout.
-func TransportContext(original, actual context.Context) context.Context {
-	request, ok := original.(*requestContext)
-	if !ok {
-		return actual
-	}
-	return &transportContext{Context: actual, request: request}
-}
-
-type transportContext struct {
-	context.Context
-	request *requestContext
-}
-
-// Err records a transport read of an ended request context.
-func (c *transportContext) Err() error {
-	err := c.Context.Err()
-	cause := reflect.ValueOf(context.Cause(c.Context))
-	requestCause := reflect.ValueOf(context.Cause(c.request.Context))
-	if err != nil && cause.IsValid() && requestCause.IsValid() && cause.Comparable() && requestCause.Comparable() && cause.Equal(requestCause) {
-		c.request.observed.Store(true)
-	}
-	return err
-}
 
 func (e *requestCancellationError) Error() string {
 	return e.status.Error()
@@ -191,25 +135,11 @@ func RequestContext(parent context.Context) (context.Context, func()) {
 	return &requestContext{Context: ctx, parent: parent}, func() { stop(); cancel(nil) }
 }
 
-func containsStatus(err, status error) bool {
-	if err == nil {
-		return false
-	}
-	if reflect.ValueOf(err).Comparable() && reflect.ValueOf(err).Equal(reflect.ValueOf(status)) {
-		return true
-	}
-	if many, ok := err.(interface{ Unwrap() []error }); ok {
-		for _, child := range many.Unwrap() {
-			if containsStatus(child, status) {
-				return true
-			}
-		}
-	}
-	return containsStatus(errors.Unwrap(err), status)
-}
-
 // Interrupted explicitly records a decision stopped by the context, retaining
 // the preceding diagnostic as well as the cancellation status.
 func Interrupted(ctx context.Context, err error) error {
+	if parent, ok := ctx.Value(requestParentKey{}).(context.Context); ok {
+		return &contextInterruptionError{error: err, status: parent.Err(), cause: context.Cause(parent)}
+	}
 	return &contextInterruptionError{error: err, status: ctx.Err(), cause: context.Cause(ctx)}
 }

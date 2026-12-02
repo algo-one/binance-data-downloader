@@ -1307,3 +1307,19 @@ func TestCheckParquetAcceptsWhatReadKlinesReads(t *testing.T) {
 		t.Errorf("checkParquet on a healthy file: %v", err)
 	}
 }
+
+func TestWriteParquetCancellationCauseDoesNotChangeSentinels(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cause error
+	}{{"unrelated sentinel", ErrNotAvailable}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(t.Context())
+			cancel(tc.cause)
+			_, err := WriteParquet(ctx, io.Discard, collectSeq(nil))
+			if !errors.Is(err, context.Canceled) || errors.Is(err, tc.cause) {
+				t.Fatalf("unexpected cancellation chain: %v", err)
+			}
+		})
+	}
+}
