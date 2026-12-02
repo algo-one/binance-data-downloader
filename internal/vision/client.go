@@ -1,10 +1,24 @@
 package vision
 
 import (
+	"net"
 	"net/http"
 	"sync"
 	"time"
 )
+
+// ownedTransport hides the underlying transport from callers and identifies the
+// only transport whose cancellation behaviour we control. A caller's transport
+// may register alternate handlers even when it has the same concrete type.
+type ownedTransport struct{ transport *http.Transport }
+
+// RoundTrip delegates to the private, library-owned transport.
+func (t *ownedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return t.transport.RoundTrip(r)
+}
+
+// CloseIdleConnections preserves http.Client's transport cleanup hook.
+func (t *ownedTransport) CloseIdleConnections() { t.transport.CloseIdleConnections() }
 
 // defaultClient is the client [NewLister] and [NewDownloader] use when handed a
 // nil one, shared by every caller that does not supply their own.
@@ -36,7 +50,11 @@ import (
 // purpose. A Transport keeps its idle connections in a per-host pool, so one
 // client holds separate pools for S3 and for data.binance.vision rather than
 // mixing them.
-var defaultClient = sync.OnceValue(NewHTTPClient)
+var defaultClient = sync.OnceValue(func() *http.Client {
+	client := NewHTTPClient()
+	client.Transport = &ownedTransport{transport: client.Transport.(*http.Transport)}
+	return client
+})
 
 // NewHTTPClient returns the *http.Client this library uses for every request in
 // a process.
@@ -59,21 +77,14 @@ var defaultClient = sync.OnceValue(NewHTTPClient)
 // documented guarantee, not an accident — so one value serves the whole worker
 // pool.
 func NewHTTPClient() *http.Client {
-	// Clone the default transport rather than building a Transport from
-	// scratch. The default carries settings worth keeping that are easy to
-	// forget: proxy configuration from the environment, the dual-stack dialer,
-	// HTTP/2 negotiation. A hand-built &http.Transport{} silently drops all of
-	// them, which is how a client stops honouring HTTPS_PROXY for no visible
-	// reason.
-	tr, ok := http.DefaultTransport.(*http.Transport)
-	if !ok {
-		// Defensive: DefaultTransport is documented to be an *http.Transport,
-		// but a program that replaced it globally would land here rather than
-		// panicking on the type assertion.
-		return &http.Client{}
+	// Construct our own transport rather than cloning the mutable global. A
+	// registered protocol, TLS handler or dialer inherited from that global
+	// could return an unrelated cancellation after a native connection trace.
+	t := &http.Transport{
+		Proxy:             http.ProxyFromEnvironment,
+		DialContext:       (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2: true,
 	}
-
-	t := tr.Clone()
 
 	// The default is 2, which is the single most consequential number here.
 	// Every request this library makes goes to the same host, so with the

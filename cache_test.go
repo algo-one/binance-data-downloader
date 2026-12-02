@@ -883,11 +883,22 @@ func TestCacheRetriesHTTPInterruptedByLeader(t *testing.T) {
 			if err := awaitCacheEvent(t, ctx, leader); !errors.Is(err, context.Canceled) {
 				t.Errorf("leader returned %v, want its own cancellation", err)
 			}
-			if err := awaitCacheEvent(t, ctx, waiter); !errors.Is(err, ErrNotAvailable) {
-				t.Errorf("waiter received %v, want the retry's 404", err)
-			}
-			if got := calls.Load(); got != 2 {
-				t.Errorf("made %d requests, want one per flight", got)
+			waiterErr := awaitCacheEvent(t, ctx, waiter)
+			if tt.http2 {
+				// A caller-supplied client has ambiguous HTTP/2 cancellation origin.
+				if !errors.Is(waiterErr, context.Canceled) {
+					t.Errorf("waiter received %v, want original cancellation", waiterErr)
+				}
+				if got := calls.Load(); got != 1 {
+					t.Errorf("made %d requests, want one shared flight", got)
+				}
+			} else {
+				if !errors.Is(waiterErr, ErrNotAvailable) {
+					t.Errorf("waiter received %v, want the retry's 404", waiterErr)
+				}
+				if got := calls.Load(); got != 2 {
+					t.Errorf("made %d requests, want one per flight", got)
+				}
 			}
 		})
 	}

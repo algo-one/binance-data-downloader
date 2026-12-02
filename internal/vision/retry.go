@@ -395,11 +395,8 @@ func doWithRetry(ctx context.Context, client *http.Client, req *http.Request, p 
 		// the context, which costs nothing here since it is the same one.
 		attemptCtx := ctx
 		var http2 atomic.Bool
-		transport := client.Transport
-		if transport == nil {
-			transport = http.DefaultTransport
-		}
-		if tr, standard := transport.(*http.Transport); standard && errkind.IsRequestContext(ctx) {
+		if owned, trusted := client.Transport.(*ownedTransport); trusted && errkind.IsRequestContext(ctx) {
+			tr := owned.transport
 			attemptCtx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 				GetConn: func(string) { http2.Store(false) },
 				GotConn: func(info httptrace.GotConnInfo) {

@@ -41,12 +41,10 @@ func TestNewHTTPClientTuning(t *testing.T) {
 		t.Error("ResponseHeaderTimeout is unset; a server that accepts a connection and says nothing would hang forever")
 	}
 
-	// Cloning http.DefaultTransport rather than building one from scratch is
-	// what keeps proxy support, the dual-stack dialer and HTTP/2. A
-	// hand-written &http.Transport{} drops all three, and the proxy one fails
-	// only for the people behind a proxy.
+	// The explicit defaults preserve proxy support and HTTP/2 without inheriting
+	// mutable global transport hooks that could obscure error provenance.
 	if tr.Proxy == nil {
-		t.Error("Proxy is nil; the transport was built from scratch rather than cloned from the default")
+		t.Error("Proxy is nil; proxy support was lost")
 	}
 
 	if !tr.ForceAttemptHTTP2 {
