@@ -110,8 +110,27 @@ description = "Build the release artefacts locally without publishing anything"
 # is what takes that property away.
 run = "goreleaser release --snapshot --clean"
 
+[tasks."release:check"]
+description = "Validate .goreleaser.yaml without building anything"
+# `goreleaser check` parses the config and reports unknown keys, wrong types and
+# deprecated options. It takes about a second, so it runs as part of `ci` on
+# every push. The snapshot above is the deeper test — it actually builds — but
+# it takes minutes and nobody runs it unless they remember to. This makes sure
+# a broken config is caught the day it breaks, not on release day.
+run = "goreleaser check"
+
+[tasks.release]
+description = "Build and upload a draft GitHub release (run by CI on a v* tag)"
+# Not meant to be run by hand. .github/workflows/release.yml runs it when a
+# version tag is pushed. It needs a GITHUB_TOKEN in the environment and a
+# checkout sitting exactly on a tag; without both, goreleaser refuses.
+#
+# The release it makes is a draft (`release.draft` in .goreleaser.yaml), so
+# even a mistaken run publishes nothing until someone clicks "Publish".
+run = "goreleaser release --clean"
+
 [tasks.ci]
 description = "Everything CI runs, in the same order"
 # `depends` runs other tasks first. Listing them here means CI and your laptop
 # can never drift apart: both run `mise run ci`.
-depends = ["fmt:check", "lint", "test", "build"]
+depends = ["fmt:check", "lint", "release:check", "test", "build"]

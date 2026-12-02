@@ -5,10 +5,8 @@
 > 6 (REST fetcher), 7 (loader orchestration), 8 (CLI), 9 (documentation and
 > release), 10 (cache management), 11 (multi-symbol download), 12 (the pre-tag
 > pass), 13 (cache retention) and 14 (terminal feedback).
-> Everything described below exists. The remaining step is publishing — the
-> v0.1.0 tag and what goes with it — which is deliberately not done yet; see
-> "goreleaser is configured but not wired to CI" below for the part of it that
-> is already prepared.
+> Everything described below exists. Releases are built by CI from a version
+> tag; see "Releases" below.
 
 ## What the library does
 
@@ -1730,7 +1728,7 @@ which would otherwise inject `-X main.version` and create a second source of
 truth for the same number. The `+dirty` suffix is a bonus: a binary built from
 uncommitted changes says so instead of impersonating the release.
 
-### goreleaser is configured but not wired to CI
+### Releases
 
 `.goreleaser.yaml` cross-compiles `bmd` for darwin and linux on amd64 and arm64,
 archives each with the licence and `docs/cli.md`, and writes one
@@ -1741,12 +1739,24 @@ resting on a pure-Go source built with `CGO_ENABLED=0`. Windows is absent on
 firmer ground: the cache layer touches paths and file permissions, which is
 where platforms actually diverge.
 
-There is no release workflow. The repository is private and its audience
-installs with `go install`, so prebuilt binaries are not needed yet. What is
-needed is a release config that has been *run* before the day it matters, which
-is what `mise run release:snapshot` is for: it builds all four platforms and
-publishes nothing. A release config first executed on release day is the one
-piece of a project guaranteed to be untested when it counts.
+Pushing a `v*` tag runs `.github/workflows/release.yml`. It runs `mise run ci`
+on the tagged commit — a tag need not sit on a commit CI has seen — and then
+`mise run release`, which uploads the archives to a **draft** GitHub release.
+Publishing it is a click on GitHub, by hand, because a published release is the
+one thing here that cannot be quietly undone.
+
+The config is exercised at two depths before a tag ever needs it.
+`mise run release:check` validates it in about a second and is part of
+`mise run ci`, so a broken config fails the push that broke it.
+`mise run release:snapshot` builds all four platforms and publishes nothing; it
+takes minutes, so it is run by hand after touching the config. A release config
+first executed on release day is the one piece of a project guaranteed to be
+untested when it counts.
+
+The repository was private when this was first set up, and its audience
+installed with `go install`, so there was deliberately no release workflow. It
+went public, and a downloadable binary is what lets someone without a Go
+toolchain use `bmd` at all — so the workflow was added.
 
 ## Scope
 

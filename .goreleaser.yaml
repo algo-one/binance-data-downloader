@@ -4,15 +4,12 @@
 # the licence and the docs, writes a checksum file over all of them, and — when
 # run without --snapshot at a git tag — uploads the lot to a GitHub release.
 #
-# # What is deliberately not here
+# # How it runs
 #
-# There is no GitHub Actions workflow driving this. The repository is private
-# and its audience is one person plus one Go program, both of which install with
-# `go install`, so prebuilt binaries are not needed yet. What is needed is a
-# release config that has been *run* before the day it matters: `mise run
-# release:snapshot` builds everything below and publishes nothing, so this file
-# is reviewable rather than aspirational. Adding the workflow later is one file
-# and no change here.
+# .github/workflows/release.yml runs `mise run release` when a v* tag is pushed.
+# Before that, `mise run release:check` validates this file on every CI run, and
+# `mise run release:snapshot` builds everything below locally and publishes
+# nothing — so this file has been *run* before the day it matters.
 #
 # Reference: https://goreleaser.com/customization/
 version: 2

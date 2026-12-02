@@ -11,6 +11,18 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Once a week, Monday 06:00 UTC, for the vulnerability scan only (see the
+  # `audit` job). The other two jobs skip themselves on this trigger: code that
+  # has not changed does not need re-testing.
+  #
+  # One GitHub rule worth knowing: in a public repository, scheduled workflows
+  # are switched off automatically after 60 days with no activity in the repo.
+  # GitHub sends an email when it happens, and one click turns it back on.
+  schedule:
+    - cron: "0 6 * * 1"
+  # Adds a "Run workflow" button on the Actions tab, so the scan can also be
+  # run on demand — for example right after a Go security announcement.
+  workflow_dispatch:
 
 # Grant the workflow no more than it needs. GitHub's default token is broader.
 permissions:
@@ -28,6 +40,9 @@ jobs:
   # where platforms diverge.
   ci:
     name: ci (${{ matrix.os }})
+    # `github.event_name` is the trigger that started this run. Skip on the
+    # weekly schedule; that run exists only for the audit job.
+    if: github.event_name != 'schedule'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -48,6 +63,7 @@ jobs:
   # and tests with the oldest supported toolchain.
   oldest-go:
     name: build with the minimum supported Go
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -79,6 +95,10 @@ jobs:
   # Kept as its own job because a newly published advisory can turn this red
   # without any code change, and that should not block an unrelated pull
   # request's test signal.
+  #
+  # That same fact is why it also runs weekly (see `schedule` above). Without
+  # it, a new advisory against a dependency would go unnoticed for as long as
+  # nobody happened to push.
   audit:
     name: vulnerability scan
     runs-on: ubuntu-latest
