@@ -537,7 +537,8 @@ func (c *cache) stage(ctx context.Context, ref archiveRef, p cachePaths) (*stage
 // before the archive changes:
 //
 //  1. Unlink the sidecar, then a barrier: return only once the unlink is on
-//     disk. On Windows the unlink is itself durable and the barrier is a no-op. If either fails, stop. The old archive has not been touched.
+//     disk. On Windows the unlink is itself durable and the barrier is a
+//     no-op. If either fails, stop. The old archive has not been touched.
 //  2. Rename the archive into place, and confirm the rename is durable. If
 //     either fails, stop. The sidecar stays absent, which the next load reads
 //     as half an entry and downloads again.

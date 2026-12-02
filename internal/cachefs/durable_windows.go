@@ -76,9 +76,16 @@ func Remove(path string) error {
 }
 
 // SyncBarrier has nothing left to do on Windows. The barrier exists so that an
-// earlier unlink cannot be undone by a crash; every removal the cache makes
-// before a changed-digest publication goes through [Remove], which is durable
-// by itself, so there is no pending change for a barrier to wait on.
+// earlier unlink cannot be undone by a crash; every removal this library makes
+// of a cache file (publication, repair, eviction and pruning) goes through
+// [Remove], which is durable by itself, so there is no pending change for a
+// barrier to wait on.
+//
+// The residual assumption is a deletion made outside this library: by hand, or
+// by an older version that used os.Remove. Windows offers no way to confirm
+// such a deletion is durable. It is accepted because NTFS commits metadata
+// through an ordered log, and the write-through rename that publishes the new
+// archive cannot reach the disk ahead of an earlier unlink in that log.
 func SyncBarrier(string) error {
 	return nil
 }

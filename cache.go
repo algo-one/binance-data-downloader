@@ -1830,7 +1830,13 @@ func (c *cache) evictEntry(
 		// removing the file first is indistinguishable from this call removing
 		// it, and the caller's question — "is this entry out of the cache" —
 		// is answered yes.
-		if err := os.Remove(file); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		//
+		// cachefs.Remove rather than os.Remove: on Windows it is the form whose
+		// result survives a crash. An eviction that stopped after the sidecar
+		// and before the parquet would otherwise leave a sidecar that is gone
+		// only for now, and the next changed-digest publication relies on the
+		// barrier treating every unlink the cache made as already durable.
+		if err := cachefs.Remove(file); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			result.Err = err
 
 			return result, nil
@@ -2198,7 +2204,10 @@ func (c *cache) pruneArchive(ctx context.Context, path string, dryRun bool) (Pru
 		// against the hash in it, and the parquet stays because it is the
 		// whole point — see cachePaths for the three files and
 		// CacheUsage.Sidecars for what deleting the wrong one would cost.
-		if err := os.Remove(path); err != nil {
+		//
+		// cachefs.Remove, like every other deletion of a cache file, so that
+		// on Windows the unlink is durable (see evictEntry).
+		if err := cachefs.Remove(path); err != nil {
 			result.Err = err
 		} else {
 			result.Removed = true

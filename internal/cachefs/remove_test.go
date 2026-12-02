@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/algo-one/binance-data-downloader/internal/cachefs"
@@ -19,9 +20,15 @@ func TestRemove(t *testing.T) {
 	tests := []struct {
 		name    string
 		exists  bool
+		stale   bool // a tombstone left by a crashed Remove already exists
 		wantErr error
 	}{
 		{name: "an existing file is removed", exists: true},
+		// On Windows this is the MOVEFILE_REPLACE_EXISTING case: the fixed
+		// tombstone name must be overwritten, not collide. Elsewhere there is
+		// no tombstone, so the stray file is simply left alone and cleaned up
+		// below.
+		{name: "a stale tombstone is overwritten", exists: true, stale: true},
 		{name: "a missing file reports ErrNotExist", wantErr: fs.ErrNotExist},
 	}
 
@@ -38,6 +45,17 @@ func TestRemove(t *testing.T) {
 				}
 			}
 
+			if tt.stale {
+				tomb := filepath.Join(dir, ".x.CHECKSUM.tmp-removed")
+				if err := os.WriteFile(tomb, []byte("old"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				// Only Windows' Remove consumes the tombstone; remove it by
+				// hand elsewhere so the empty-directory check below holds.
+				t.Cleanup(func() { _ = os.Remove(tomb) })
+			}
+
 			err := cachefs.Remove(path)
 			if !errors.Is(err, tt.wantErr) {
 				t.Fatalf("Remove = %v, want %v", err, tt.wantErr)
@@ -50,6 +68,10 @@ func TestRemove(t *testing.T) {
 			entries, err := os.ReadDir(dir)
 			if err != nil {
 				t.Fatal(err)
+			}
+
+			if tt.stale && runtime.GOOS != "windows" {
+				entries = nil // the stray file is the test's own
 			}
 
 			if len(entries) != 0 {

@@ -390,6 +390,12 @@ rename returns the sidecar's name is gone even after a crash, which is all steps
 ones that invalidate or find an absent sidecar, works as on Linux and macOS. A
 crash between the rename and the delete can leave the `.tmp-removed` file behind;
 it is junk like any interrupted temporary file and does not affect the entry.
+Every deletion the library makes of a cache file, including `evict` and `prune`,
+takes this route. The one thing it cannot cover is a file deleted outside the
+library, by hand or by an older version that used a plain delete: Windows cannot
+confirm that such a deletion is durable. That is accepted because NTFS commits
+metadata through an ordered log, so the write-through rename that publishes a new
+archive cannot reach the disk ahead of the earlier delete.
 
 ### Repairing a damaged archive
 
