@@ -12,6 +12,8 @@ import (
 	"path"
 	"strings"
 	"time"
+
+	"github.com/algo-one/binance-data-downloader/internal/errkind"
 )
 
 // DefaultDownloadBaseURL is where the archives themselves are served.
@@ -291,7 +293,7 @@ func (d *Downloader) Download(ctx context.Context, key string, dst io.Writer) (R
 		// Naming the byte count turns "connection reset" into something a
 		// reader can act on: reset after 0 bytes is a different problem from
 		// reset after 90 MB.
-		return Result{}, fmt.Errorf("downloading %q: after %d bytes: %w", key, n, err)
+		return Result{}, fmt.Errorf("downloading %q: after %d bytes: %w", key, n, errkind.MarkContextInterruption(ctx, err))
 	}
 
 	// A body shorter than its declared length means a truncated transfer.
@@ -326,7 +328,7 @@ func (d *Downloader) Checksum(ctx context.Context, archiveKey string) (string, e
 
 	sum, err := ReadChecksum(resp.Body, path.Base(archiveKey))
 	if err != nil {
-		return "", fmt.Errorf("reading %q: %w", key, err)
+		return "", fmt.Errorf("reading %q: %w", key, errkind.MarkContextInterruption(ctx, err))
 	}
 
 	return sum, nil

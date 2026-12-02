@@ -7,6 +7,8 @@ import (
 	"flag"
 	"strings"
 	"testing"
+
+	"github.com/algo-one/binance-data-downloader/internal/errkind"
 )
 
 // These tests exist mostly to demonstrate the payoff of the structure in
@@ -191,6 +193,12 @@ func TestReportExitStatuses(t *testing.T) {
 			err:      errors.Join(errors.New("fetching BTCUSDT"), context.Canceled),
 			want:     exitInterrupted,
 			wantSaid: "interrupted",
+		},
+		{
+			name:     "exhausted cache retries are an operational failure",
+			err:      errors.Join(errkind.ErrForeignCacheCancellation, context.Canceled),
+			want:     exitFailure,
+			wantSaid: "other callers' cancellations",
 		},
 		{
 			name:     "anything else is 1",

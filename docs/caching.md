@@ -347,9 +347,12 @@ another's range would be a silent, data-dependent bug.
 
 `singleflight` has one sharp edge worth knowing about: the shared call runs
 under the context of whichever caller arrived first, so if *that* caller cancels,
-everyone waiting is handed a cancellation that has nothing to do with them. The
-cache detects exactly that case — a context error on a call whose own context is
-still alive — and asks again, at most twice.
+the operation interrupted by that context marks the shared error. A waiter
+whose own context is still live asks again, at most twice. If all attempts are
+abandoned, the final error retains the last leader's cause. An independent HTTP
+timeout, including an HTTP client's own deadline, keeps its network error and
+does not trigger another shared load. A caller whose context ends receives its
+own cancellation error.
 
 ## What was left out
 

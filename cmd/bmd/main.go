@@ -40,6 +40,7 @@ import (
 	// as an alias means a reader of this file does not have to open another
 	// one to learn what "binancedata." refers to.
 	binancedata "github.com/algo-one/binance-data-downloader"
+	"github.com/algo-one/binance-data-downloader/internal/errkind"
 )
 
 // Process exit statuses.
@@ -127,7 +128,7 @@ func report(err error, stderr io.Writer) int {
 		// asking for help is not a failure.
 		return exitOK
 
-	case errors.Is(err, context.Canceled):
+	case errors.Is(err, context.Canceled) && !errors.Is(err, errkind.ErrForeignCacheCancellation):
 		// Ctrl-C. Say something, because a command that stops mid-download and
 		// prints nothing is indistinguishable from one that finished.
 		//

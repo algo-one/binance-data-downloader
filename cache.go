@@ -17,6 +17,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"github.com/algo-one/binance-data-downloader/internal/errkind"
 	"github.com/algo-one/binance-data-downloader/internal/vision"
 )
 
@@ -304,11 +305,10 @@ func (c *cache) paths(ref archiveRef) (cachePaths, error) {
 // working around. The function runs under the context of whichever caller
 // arrived first, so if *that* caller cancels — a backtest interrupted, a
 // timeout elapsed — every other caller waiting on the same archive is handed
-// its context error, describing a cancellation that has nothing to do with
-// them. The loop below detects exactly that case: an error that is a
-// cancellation, on a call whose own context is still perfectly alive. The
-// answer is to ask again, since the abandoned call has already left the group
-// and a fresh one runs under a live context.
+// its context error, marked by the operation that observed the interruption.
+// A live waiter asks again, since the abandoned call has already left the
+// group and a fresh one runs under a live context. An independent network
+// timeout can match the same deadline sentinel but does not trigger this retry.
 //
 // It is bounded rather than unconditional because "ask again" is only certainly
 // progress if nobody else is cancelling in a loop, and an unbounded retry that
@@ -405,7 +405,7 @@ func (c *cache) klinesWithCompletion(ctx context.Context, loader *Loader, retry 
 					c.sf.Forget(p.parquet)
 					delete(c.flights, p.parquet)
 					c.flightMu.Unlock()
-					return nil, err
+					return nil, errkind.MarkContextInterruption(ctx, err)
 				}
 				defer release()
 			}
@@ -464,22 +464,22 @@ func (c *cache) klinesWithCompletion(ctx context.Context, loader *Loader, retry 
 			c.flightMu.Lock()
 			delete(participants, participant)
 			c.flightMu.Unlock()
+			// Both select cases can be ready. The caller's own error wins,
+			// regardless of which result the shared load produced.
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+
 			if res.Err != nil {
-				if isForeignCancellation(ctx, res.Err) {
+				if errkind.IsContextInterruption(res.Err) {
 					if attempt < cacheRetriesOnForeignCancel {
 						continue
 					}
 
-					// The retries are spent and the error still belongs to
-					// somebody else. Calling Error() rather than wrapping with
-					// %w is the same deliberate flattening load does with a
-					// superseded read, and for the same kind of reason: leaving
-					// context.Canceled in the chain would let a caller whose own
-					// context is perfectly alive ask errors.Is(err,
-					// context.Canceled), get true, and conclude it was the one
-					// who gave up.
-					return nil, fmt.Errorf("cache: %s: abandoned %d times by other callers' cancellations (last: %s)",
-						p.name, attempt+1, res.Err.Error())
+					// Keep the last cause inspectable and the exhausted
+					// waiter's failure distinct from its own cancellation.
+					return nil, fmt.Errorf("cache: %s: abandoned %d times by %w (last: %w)",
+						p.name, attempt+1, errkind.ErrForeignCacheCancellation, res.Err)
 				}
 
 				return nil, res.Err
@@ -491,7 +491,7 @@ func (c *cache) klinesWithCompletion(ctx context.Context, loader *Loader, retry 
 			// load returns []Kline and nothing else does.
 			klines, ok := res.Val.([]Kline)
 			if !ok {
-				return nil, fmt.Errorf("cache: %s: internal error: unexpected result type %T", p.name, res.Val)
+				return nil, fmt.Errorf("cache: %s: %w %T", p.name, errUnexpectedCacheResult, res.Val)
 			}
 
 			if res.Shared {
@@ -503,16 +503,6 @@ func (c *cache) klinesWithCompletion(ctx context.Context, loader *Loader, retry 
 			return klines, nil
 		}
 	}
-}
-
-// isForeignCancellation reports whether err is a cancellation belonging to
-// somebody else: a context error, on a call whose own context is still live.
-func isForeignCancellation(ctx context.Context, err error) bool {
-	if ctx.Err() != nil {
-		return false
-	}
-
-	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // load is the body of one cache lookup, run once per archive by singleflight.
@@ -546,14 +536,14 @@ func (c *cache) load(ctx context.Context, ref archiveRef, spec decodeSpec, p cac
 
 	if sum != "" {
 		klines, err := readParquetFile(ctx, p.parquet, parquetStamp{SourceFile: p.name, SourceSHA256: sum})
+		err = errkind.MarkContextInterruption(ctx, err)
 		switch {
 		case err == nil:
 			return klines, nil
 
 		case ctx.Err() != nil:
-			// The read was interrupted rather than found wanting. Falling
-			// through to the download would turn a cancellation into network
-			// traffic.
+			// The leader's context has ended. Keep the read error as
+			// classified above and avoid starting a download.
 			return nil, err
 
 		case !errors.Is(err, fs.ErrNotExist):
@@ -571,6 +561,7 @@ func (c *cache) load(ctx context.Context, ref archiveRef, spec decodeSpec, p cac
 
 	klines, err := c.build(ctx, spec, p, sum)
 	if err != nil {
+		err = errkind.MarkContextInterruption(ctx, err)
 		if stale != nil {
 			// The discarded read's message is flattened to a string on
 			// purpose. Wrapping it with a second %w would put it in the error

@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -16,8 +17,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/algo-one/binance-data-downloader/internal/errkind"
 	"github.com/algo-one/binance-data-downloader/internal/vision"
 )
 
@@ -655,6 +658,340 @@ func TestCacheHonoursCancellation(t *testing.T) {
 
 	if len(entries) != 0 {
 		t.Errorf("a cancelled call left %s in the cache root, want it untouched", names(entries))
+	}
+}
+
+// TestCachePreservesHTTPTimeout checks both phases of a real Client.Timeout.
+// The body case holds cleanup open until the leader's own deadline expires,
+// so the waiter sees the independent timeout after the leader has stopped.
+func TestCachePreservesHTTPTimeout(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		body     bool
+		requests int64
+	}{
+		{name: "headers with live caller", requests: 4},
+		{name: "body with late leader deadline", body: true, requests: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			var calls atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if tt.body {
+					_, _ = io.WriteString(w, "partial checksum")
+					_ = http.NewResponseController(w).Flush()
+				}
+				<-r.Context().Done()
+			}))
+			defer server.Close()
+
+			client := server.Client()
+			client.Timeout = 100 * time.Millisecond
+			proceed := make(chan struct{})
+			bodyClosing := make(chan struct{}, 1)
+			if tt.body {
+				client.Transport = &timeoutBodyTransport{next: client.Transport, closing: bodyClosing, proceed: proceed}
+			}
+			policy := fastPolicy()
+			policy.MaxAttempts = 4
+			c, err := newCache(t.TempDir(), vision.NewDownloader(server.URL, client, policy))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if !tt.body {
+				_, err = c.klines(ctx, testRef(), testSpec())
+			} else {
+				err = cacheTimeoutAfterLeaderDeadline(t, ctx, c, bodyClosing, proceed)
+			}
+			want := "Client.Timeout"
+			if tt.body {
+				// The transport and the client's timer can report the same
+				// deadline in different words. The read diagnostic survives.
+				want = "reading "
+			}
+			if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), want) {
+				t.Fatalf("klines returned %v, want the original HTTP timeout", err)
+			}
+			if got := calls.Load(); got != tt.requests {
+				t.Errorf("made %d requests, want %d from one flight", got, tt.requests)
+			}
+		})
+	}
+}
+
+type timeoutBodyTransport struct {
+	next    http.RoundTripper
+	closing chan<- struct{}
+	proceed <-chan struct{}
+}
+
+func (tr *timeoutBodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := tr.next.RoundTrip(req)
+	if err == nil {
+		resp.Body = &timeoutClosingBody{ReadCloser: resp.Body, closing: tr.closing, proceed: tr.proceed}
+	}
+	return resp, err
+}
+
+type timeoutClosingBody struct {
+	io.ReadCloser
+	closing chan<- struct{}
+	proceed <-chan struct{}
+}
+
+func (b *timeoutClosingBody) Close() error {
+	select {
+	case b.closing <- struct{}{}:
+	default:
+	}
+	<-b.proceed
+	return b.ReadCloser.Close()
+}
+
+func cacheTimeoutAfterLeaderDeadline(
+	t *testing.T, ctx context.Context, c *cache, bodyClosing <-chan struct{}, proceed chan struct{},
+) error {
+	t.Helper()
+	resumeCleanup := sync.OnceFunc(func() { close(proceed) })
+	defer resumeCleanup()
+
+	// Delay HTTP work until both callers have registered. The synthetic
+	// retry delays come from fastPolicy; the real client enforces its timeout.
+	admit := make(chan struct{})
+	openAdmission := sync.OnceFunc(func() { close(admit) })
+	defer openAdmission()
+	c.limit = func(ctx context.Context) (func(), error) {
+		select {
+		case <-admit:
+			return func() {}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	registered := make(chan struct{}, 8)
+	c.testHookRegistered = func(string) { registered <- struct{}{} }
+
+	leaderCtx, cancelLeader := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancelLeader()
+	leader := make(chan error, 1)
+	go func() { _, err := c.klines(leaderCtx, testRef(), testSpec()); leader <- err }()
+	awaitCacheEvent(t, ctx, registered)
+	waiter := make(chan error, 1)
+	go func() { _, err := c.klines(ctx, testRef(), testSpec()); waiter <- err }()
+	awaitCacheEvent(t, ctx, registered)
+
+	openAdmission()
+	awaitCacheEvent(t, ctx, bodyClosing)
+	if err := leaderCtx.Err(); err != nil {
+		t.Fatalf("client timeout did not reach body cleanup before leader deadline: %v", err)
+	}
+	awaitCacheEvent(t, ctx, leaderCtx.Done())
+	if err := awaitCacheEvent(t, ctx, leader); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("leader returned %v, want its deadline error", err)
+	}
+	resumeCleanup()
+
+	return awaitCacheEvent(t, ctx, waiter)
+}
+
+func awaitCacheEvent[T any](t *testing.T, ctx context.Context, ch <-chan T) T {
+	t.Helper()
+	select {
+	case event := <-ch:
+		return event
+	case <-ctx.Done():
+		t.Fatalf("waiting for cache test event: %v", ctx.Err())
+		var zero T
+		return zero
+	}
+}
+
+func TestCacheRetriesHTTPInterruptedByLeader(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		cause error
+	}{
+		{name: "ordinary cancellation"},
+		{name: "custom cause", cause: errors.New("leader stopped early")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			var calls atomic.Int64
+			requested := make(chan struct{}, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) == 1 {
+					requested <- struct{}{}
+					<-r.Context().Done()
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			defer srv.Close()
+			c, err := newCache(t.TempDir(), vision.NewDownloader(srv.URL, srv.Client(), fastPolicy()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			registered := make(chan struct{}, 8)
+			c.testHookRegistered = func(string) { registered <- struct{}{} }
+
+			leaderCtx, stopLeader := context.WithCancelCause(ctx)
+			defer stopLeader(nil)
+			leader := make(chan error, 1)
+			go func() { _, err := c.klines(leaderCtx, testRef(), testSpec()); leader <- err }()
+			awaitCacheEvent(t, ctx, requested)
+			awaitCacheEvent(t, ctx, registered)
+
+			waiter := make(chan error, 1)
+			go func() { _, err := c.klines(ctx, testRef(), testSpec()); waiter <- err }()
+			awaitCacheEvent(t, ctx, registered)
+			stopLeader(tt.cause)
+
+			if err := awaitCacheEvent(t, ctx, leader); !errors.Is(err, context.Canceled) {
+				t.Errorf("leader returned %v, want its own cancellation", err)
+			}
+			if err := awaitCacheEvent(t, ctx, waiter); !errors.Is(err, ErrNotAvailable) {
+				t.Errorf("waiter received %v, want the retry's 404", err)
+			}
+			if got := calls.Load(); got != 2 {
+				t.Errorf("made %d requests, want one per flight", got)
+			}
+		})
+	}
+}
+
+func TestCacheForeignCancellation(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		leaders   int
+		cancelOwn bool
+	}{
+		{name: "retry", leaders: 1},
+		{name: "exhaustion", leaders: 3},
+		{name: "caller cancelled", leaders: 1, cancelOwn: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				checkCacheCancellation(t, tt.leaders, tt.cancelOwn)
+			})
+		})
+	}
+}
+
+func checkCacheCancellation(t *testing.T, leaders int, cancelOwn bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+
+	// Stop each caller after registration so the next leader can register
+	// before the waiter handles the previous result and joins its retry.
+	registered := make(chan chan struct{})
+	finish := make(chan struct{})
+	terminal := errors.New("retry reached the next load")
+	c := &cache{root: t.TempDir()}
+	c.testHookRegistered = func(string) {
+		proceed := make(chan struct{})
+		select {
+		case registered <- proceed:
+		case <-ctx.Done():
+			return
+		}
+		select {
+		case <-proceed:
+		case <-ctx.Done():
+		}
+	}
+	c.limit = func(ctx context.Context) (func(), error) {
+		select {
+		case <-finish:
+			return nil, terminal
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	start := func(ctx context.Context) (<-chan error, chan struct{}) {
+		done := make(chan error, 1)
+		go func() { _, err := c.klines(ctx, testRef(), testSpec()); done <- err }()
+		return done, awaitCacheEvent(t, ctx, registered)
+	}
+
+	leaderCtx, stopLeader := context.WithCancel(ctx)
+	defer stopLeader()
+	leader, letLeaderRead := start(leaderCtx)
+	close(letLeaderRead)
+
+	var waitCtx context.Context
+	var stopWaiter context.CancelFunc
+	if cancelOwn {
+		waitCtx, stopWaiter = context.WithTimeout(ctx, 10*time.Millisecond)
+	} else {
+		waitCtx, stopWaiter = context.WithCancel(ctx)
+	}
+	defer stopWaiter()
+	waiter, letWaiterRead := start(waitCtx)
+
+	stopLeader()
+	if err := awaitCacheEvent(t, ctx, leader); !errors.Is(err, context.Canceled) {
+		t.Fatalf("leader returned %v, want its own cancellation", err)
+	}
+	synctest.Wait() // The old flight has finished before any new registration.
+	for range leaders - 1 {
+		nextCtx, stopNext := context.WithCancel(ctx)
+		defer stopNext()
+		nextLeader, letNextRead := start(nextCtx)
+		close(letNextRead)
+		close(letWaiterRead)
+		letWaiterRead = awaitCacheEvent(t, ctx, registered)
+		stopNext()
+		if err := awaitCacheEvent(t, ctx, nextLeader); !errors.Is(err, context.Canceled) {
+			t.Fatalf("retry leader returned %v, want cancellation", err)
+		}
+		synctest.Wait()
+	}
+
+	if cancelOwn {
+		awaitCacheEvent(t, ctx, waitCtx.Done())
+	}
+	if leaders == 1 && !cancelOwn {
+		close(finish)
+	}
+	close(letWaiterRead)
+	if leaders == 1 && !cancelOwn {
+		close(awaitCacheEvent(t, ctx, registered))
+	}
+	err := awaitCacheEvent(t, ctx, waiter)
+	switch {
+	case cancelOwn:
+		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errkind.ErrForeignCacheCancellation) {
+			t.Errorf("cancelled waiter returned %v, want its own deadline", err)
+		}
+	case leaders > 1:
+		if !errors.Is(err, context.Canceled) || !errors.Is(err, errkind.ErrForeignCacheCancellation) ||
+			!strings.Contains(err.Error(), "abandoned 3 times") {
+			t.Errorf("live waiter returned %v, want exhaustion wrapping context.Canceled", err)
+		}
+	default:
+		if !errors.Is(err, terminal) {
+			t.Errorf("live waiter returned %v, want the new flight's error", err)
+		}
 	}
 }
 

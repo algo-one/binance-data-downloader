@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strconv"
 	"time"
+
+	"github.com/algo-one/binance-data-downloader/internal/errkind"
 )
 
 // This file holds the retry loop shared by every request this package makes —
@@ -377,7 +379,7 @@ func doWithRetry(ctx context.Context, client *http.Client, req *http.Request, p 
 		// calls.
 		if p.Reserve != nil {
 			if err := p.Reserve(ctx); err != nil {
-				return nil, fmt.Errorf("%s: %w", req.URL, err)
+				return nil, fmt.Errorf("%s: %w", req.URL, errkind.MarkContextInterruption(ctx, err))
 			}
 		}
 
@@ -421,11 +423,10 @@ func doWithRetry(ctx context.Context, client *http.Client, req *http.Request, p 
 
 		switch {
 		case err != nil:
-			// A cancelled or expired context is not a failure to retry — it
-			// is an instruction to stop. Checking ctx rather than the error's
-			// type catches every wrapping net/http applies on the way out.
+			// An ended context stops retries, but it may have ended after an
+			// independent HTTP timeout. Preserve the failed attempt's cause.
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return nil, errkind.MarkContextInterruption(ctx, err)
 			}
 
 			lastErr = err
@@ -464,7 +465,7 @@ func doWithRetry(ctx context.Context, client *http.Client, req *http.Request, p 
 		}
 
 		if err := p.wait(ctx, delay); err != nil {
-			return nil, err
+			return nil, errkind.MarkContextInterruption(ctx, err)
 		}
 	}
 }

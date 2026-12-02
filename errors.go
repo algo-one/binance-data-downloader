@@ -138,4 +138,6 @@ var (
 	// ban lasts, every later REST request on the same Loader is refused with
 	// it, unsent, until then; when it does not, no length is assumed.
 	ErrIPBanned = errors.New("ip banned")
+
+	errUnexpectedCacheResult = errors.New("internal error: unexpected result type")
 )

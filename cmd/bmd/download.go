@@ -244,8 +244,8 @@ func runDownload(
 			// A cancellation is not this request's fault and is not a partial
 			// failure to report at the end — it ends the run. Without this the
 			// loop would carry on and report every remaining one as failed.
-			if ctx.Err() != nil {
-				return err
+			if interrupted := ctx.Err(); interrupted != nil {
+				return interrupted
 			}
 
 			// Stored as it came back, with no prefix wrapped around it. Two

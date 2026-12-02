@@ -1406,6 +1406,8 @@ three intervals of one symbol the symbol alone labels all three failures
 identically and the file that is missing is the one the pair identifies. A
 cancellation is treated differently and ends the run, since otherwise Ctrl-C
 would be reported as every remaining download having failed.
+If shared archive retries are exhausted by other callers' cancellations, the
+command reports an operational failure and prints the last cause.
 
 **Everything but the symbol and the interval is parsed once**, and the clock is
 the reason. With `-end` left off the range ends "now"; reading that per request
