@@ -101,6 +101,9 @@ Flags:
 	sp.stop()
 
 	if err != nil {
+		if interrupted := ctx.Err(); interrupted != nil {
+			return interrupted
+		}
 		return err
 	}
 

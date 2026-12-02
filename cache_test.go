@@ -815,6 +815,10 @@ func awaitCacheEvent[T any](t *testing.T, ctx context.Context, ch <-chan T) T {
 	}
 }
 
+type nonComparableError []string
+
+func (e nonComparableError) Error() string { return strings.Join(e, ", ") }
+
 func TestCacheRetriesHTTPInterruptedByLeader(t *testing.T) {
 	t.Parallel()
 
@@ -824,6 +828,7 @@ func TestCacheRetriesHTTPInterruptedByLeader(t *testing.T) {
 	}{
 		{name: "ordinary cancellation"},
 		{name: "custom cause", cause: errors.New("leader stopped early")},
+		{name: "non-comparable cause", cause: nonComparableError{"leader stopped early"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2254,5 +2259,128 @@ func TestWalkCacheFilesOnAMissingRoot(t *testing.T) {
 
 	if calls != 0 {
 		t.Errorf("the callback ran %d times on a root that does not exist, want 0", calls)
+	}
+}
+
+// The leader may finish after a Parquet miss but before the rebuild decision.
+// A waiter must rebuild the already verified archive in a new flight.
+func TestCacheRetriesCanceledParquetMiss(t *testing.T) {
+	for _, tc := range []struct{ name string }{{"missing parquet"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, requests, want, p := warmCache(t)
+			if err := os.Remove(p.parquet); err != nil {
+				t.Fatal(err)
+			}
+			entered, release := make(chan struct{}), make(chan struct{})
+			var calls atomic.Int64
+			c.limit = func(context.Context) (func(), error) {
+				if calls.Add(1) == 1 {
+					close(entered)
+					<-release
+				}
+				return func() {}, nil
+			}
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			registered := make(chan struct{}, 4)
+			c.testHookRegistered = func(string) { registered <- struct{}{} }
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			leaderCtx, stop := context.WithCancel(ctx)
+			leader := make(chan error, 1)
+			go func() { _, err := c.klines(leaderCtx, testRef(), testSpec()); leader <- err }()
+			awaitCacheEvent(t, ctx, entered)
+			awaitCacheEvent(t, ctx, registered)
+			type result struct {
+				klines []Kline
+				err    error
+			}
+			waiter := make(chan result, 1)
+			go func() { k, err := c.klines(ctx, testRef(), testSpec()); waiter <- result{k, err} }()
+			awaitCacheEvent(t, ctx, registered)
+			stop()
+			unblock()
+			if err := awaitCacheEvent(t, ctx, leader); !errors.Is(err, context.Canceled) {
+				t.Fatalf("leader: %v", err)
+			}
+			got := awaitCacheEvent(t, ctx, waiter)
+			if got.err != nil || len(got.klines) != len(want) {
+				t.Fatalf("waiter: %d candles, %v", len(got.klines), got.err)
+			}
+			if requests.Load() != 2 {
+				t.Fatalf("unexpected network requests: %d", requests.Load())
+			}
+		})
+	}
+}
+
+type originTransport struct {
+	joined  bool
+	started chan struct{}
+	release chan struct{}
+	calls   atomic.Int64
+}
+
+func (tr *originTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if tr.calls.Add(1) > 1 {
+		return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
+	}
+	close(tr.started)
+	if tr.joined {
+		<-req.Context().Done()
+		return nil, errors.Join(req.Context().Err(), errors.New("transport diagnostic"))
+	}
+	<-tr.release
+	return nil, fmt.Errorf("independent transport deadline: %w", context.DeadlineExceeded)
+}
+
+func TestCacheTransportCancellationOrigin(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		joined bool
+	}{{"joined leader cancellation", true}, {"independent deadline", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			tr := &originTransport{joined: tc.joined, started: make(chan struct{}), release: make(chan struct{})}
+			unblock := sync.OnceFunc(func() { close(tr.release) })
+			defer unblock()
+			policy := fastPolicy()
+			policy.MaxAttempts = 1
+			c, err := newCache(t.TempDir(), vision.NewDownloader("http://example.invalid", &http.Client{Transport: tr}, policy))
+			if err != nil {
+				t.Fatal(err)
+			}
+			registered := make(chan struct{}, 4)
+			c.testHookRegistered = func(string) { registered <- struct{}{} }
+			leaderCtx, stop := context.WithTimeout(ctx, 200*time.Millisecond)
+			defer stop()
+			leader := make(chan error, 1)
+			go func() { _, err := c.klines(leaderCtx, testRef(), testSpec()); leader <- err }()
+			awaitCacheEvent(t, ctx, tr.started)
+			awaitCacheEvent(t, ctx, registered)
+			waiter := make(chan error, 1)
+			go func() { _, err := c.klines(ctx, testRef(), testSpec()); waiter <- err }()
+			awaitCacheEvent(t, ctx, registered)
+			if tc.joined {
+				stop()
+			} else {
+				awaitCacheEvent(t, ctx, leaderCtx.Done())
+			}
+			if err := awaitCacheEvent(t, ctx, leader); err == nil {
+				t.Fatal("leader unexpectedly succeeded")
+			}
+			if !tc.joined {
+				unblock()
+			}
+			got := awaitCacheEvent(t, ctx, waiter)
+			if tc.joined {
+				if !errors.Is(got, ErrNotAvailable) || tr.calls.Load() != 2 {
+					t.Fatalf("joined: %v, calls %d", got, tr.calls.Load())
+				}
+			} else if !errors.Is(got, context.DeadlineExceeded) || tr.calls.Load() != 1 {
+				t.Fatalf("independent: %v, calls %d", got, tr.calls.Load())
+			}
+		})
 	}
 }

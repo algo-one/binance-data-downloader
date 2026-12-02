@@ -278,6 +278,8 @@ func NewDownloader(baseURL string, client *http.Client, p Policy) *Downloader {
 // reported to the caller rather than restarted, because restarting would need
 // to rewind dst and an io.Writer cannot be rewound.
 func (d *Downloader) Download(ctx context.Context, key string, dst io.Writer) (Result, error) {
+	ctx, cancel := errkind.RequestContext(ctx)
+	defer cancel()
 	resp, err := d.get(ctx, key)
 	if err != nil {
 		return Result{}, err
@@ -320,6 +322,8 @@ func (d *Downloader) Download(ctx context.Context, key string, dst io.Writer) (R
 func (d *Downloader) Checksum(ctx context.Context, archiveKey string) (string, error) {
 	key := archiveKey + ChecksumSuffix
 
+	ctx, cancel := errkind.RequestContext(ctx)
+	defer cancel()
 	resp, err := d.get(ctx, key)
 	if err != nil {
 		return "", err

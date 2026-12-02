@@ -3,6 +3,7 @@ package binancedata
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/algo-one/binance-data-downloader/internal/errkind"
 	"github.com/algo-one/binance-data-downloader/internal/plan"
 	"github.com/algo-one/binance-data-downloader/internal/vision"
 )
@@ -3828,6 +3830,29 @@ func TestStreamSinglePermitFinishesEarlierSourceFirst(t *testing.T) {
 				}
 				h.assertIdle(t)
 			})
+		})
+	}
+}
+
+func TestCanceledSourceDoesNotPublishPause(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		exhausted bool
+	}{{"interruption", false}, {"foreign exhaustion", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := &Loader{minPause: time.Second, maxPause: time.Second, logger: slog.New(slog.DiscardHandler)}
+			ctx, cancel := context.WithCancelCause(t.Context())
+			cancel(ErrRateLimited)
+			err := errkind.Interrupted(ctx, ErrRateLimited)
+			if tc.exhausted {
+				err = fmt.Errorf("%w: %w", errkind.ErrForeignCacheCancellation, err)
+			}
+			if got := l.completeSource(err, true); !errors.Is(got, ErrRateLimited) {
+				t.Fatalf("changed failure: %v", got)
+			}
+			if l.pause(t.Context(), err) || !l.gate.until.IsZero() {
+				t.Fatal("cancellation published a rate-limit pause")
+			}
 		})
 	}
 }

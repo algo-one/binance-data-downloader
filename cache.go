@@ -426,7 +426,7 @@ func (c *cache) klinesWithCompletion(ctx context.Context, loader *Loader, retry 
 			// Retire this flight under the same lock as registration. A late
 			// caller starts a new flight instead of missing the pause decision.
 			c.flightMu.Lock()
-			if err != nil {
+			if err != nil && !errkind.IsContextInterruption(err) {
 				for participant := range participants {
 					if participant.ctx.Err() == nil && participant.loader != nil {
 						err = participant.loader.completeSource(err, participant.retry)
@@ -544,7 +544,7 @@ func (c *cache) load(ctx context.Context, ref archiveRef, spec decodeSpec, p cac
 		case ctx.Err() != nil:
 			// The leader's context has ended. Keep the read error as
 			// classified above and avoid starting a download.
-			return nil, err
+			return nil, errkind.Interrupted(ctx, err)
 
 		case !errors.Is(err, fs.ErrNotExist):
 			// Worth carrying: "there was a file here and it could not be used"

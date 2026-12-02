@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -160,5 +161,35 @@ func TestListReportsAFailedLookup(t *testing.T) {
 
 	if stdout.Len() != 0 {
 		t.Errorf("stdout = %q, want nothing when the lookup failed", stdout.String())
+	}
+}
+
+func TestListPrefersCallerCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cancel bool
+	}{
+		{name: "interrupted", cancel: true},
+		{name: "live caller"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			failure := errors.New("transport failure")
+			f := &fakeLoader{availableErr: failure}
+			f.install(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.cancel {
+				cancel()
+			}
+			var stdout, stderr bytes.Buffer
+			err := run(ctx, []string{"list", "-symbol", "BTCUSDT", "-interval", "1h"}, &stdout, &stderr)
+			want := failure
+			if tc.cancel {
+				want = context.Canceled
+			}
+			if !errors.Is(err, want) {
+				t.Fatalf("got %v, want %v", err, want)
+			}
+		})
 	}
 }

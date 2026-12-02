@@ -55,6 +55,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/algo-one/binance-data-downloader/internal/errkind"
 	"github.com/algo-one/binance-data-downloader/internal/plan"
 	"github.com/algo-one/binance-data-downloader/internal/vision"
 )
@@ -1134,7 +1135,7 @@ func (l *Loader) work(ctx context.Context, req Request, c plan.Chunk, now time.T
 // substitutes would be the nested-semaphore deadlock in a new costume.
 func (l *Loader) ladder(ctx context.Context, req Request, c plan.Chunk, now time.Time, retry bool) ([]Kline, error) {
 	klines, err := l.source(ctx, req, c, now, retry)
-	if err == nil || !errors.Is(err, ErrNotAvailable) {
+	if err == nil || errkind.IsContextInterruption(err) || errors.Is(err, errkind.ErrForeignCacheCancellation) || !errors.Is(err, ErrNotAvailable) {
 		return klines, err
 	}
 
@@ -1216,7 +1217,7 @@ func (l *Loader) source(ctx context.Context, req Request, c plan.Chunk, now time
 // shared load releases its permit. It does not log while registration is locked;
 // the participant reports the pause after receiving the result.
 func (l *Loader) completeSource(err error, retry bool) error {
-	if !retry || !errors.Is(err, ErrRateLimited) || errors.Is(err, ErrIPBanned) {
+	if errkind.IsContextInterruption(err) || errors.Is(err, errkind.ErrForeignCacheCancellation) || !retry || !errors.Is(err, ErrRateLimited) || errors.Is(err, ErrIPBanned) {
 		return err
 	}
 	var rl *vision.RateLimitError
@@ -1240,6 +1241,9 @@ func (e *publishedPauseError) Unwrap() error { return e.error }
 // pause decides whether err is worth slowing the whole pipeline for, and does
 // it. It reports whether the chunk should be tried again.
 func (l *Loader) pause(ctx context.Context, err error) bool {
+	if errkind.IsContextInterruption(err) || errors.Is(err, errkind.ErrForeignCacheCancellation) {
+		return false
+	}
 	var published *publishedPauseError
 	if errors.As(err, &published) {
 		l.logger.WarnContext(ctx, "rate limited, pausing the pipeline", "err", err)
