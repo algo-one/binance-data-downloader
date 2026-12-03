@@ -51,19 +51,19 @@ import "errors"
 // A `var` block groups related declarations the way an import block groups
 // imports. It is one declaration, not six, and reads as a single unit.
 var (
-	// ErrInvalidRequest reports that a request was rejected before any I/O
-	// happened, because something about the request itself is wrong: an
-	// unknown interval, a malformed symbol, a start after its end, an interval
-	// Binance does not publish at the granularity being asked for.
+	// ErrInvalidRequest reports that a request was rejected because something
+	// about the request itself is wrong: an unknown interval, a malformed
+	// symbol, a start after its end, an interval Binance does not publish at
+	// the granularity being asked for.
 	//
-	// This error is always the caller's to fix, and it is almost always
-	// cheap: no network round trip is spent discovering it.
+	// This error is always the caller's to fix, and it is usually cheap: most
+	// causes are found before any network round trip.
 	//
-	// One case is found only after REST I/O. A range whose REST part needs
-	// more pages than one fetch allows (a thousand pages of a thousand
-	// candles) fails with this error once those pages have been fetched. The
-	// fix is to split the range and fetch it in parts; retrying the same range
-	// fails the same way.
+	// Two causes are found only after REST I/O. The REST endpoint can answer
+	// 400, and a range whose REST part needs more pages than one fetch allows
+	// (a thousand pages of a thousand candles) fails once those pages have
+	// been fetched. For the page budget the fix is to split the range and
+	// fetch it in parts; retrying the same range fails the same way.
 	ErrInvalidRequest = errors.New("invalid request")
 
 	// ErrNotAvailable reports that Binance does not have the requested data —

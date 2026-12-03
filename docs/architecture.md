@@ -1839,7 +1839,7 @@ caller already wrote has to change. The distinction existed inside
 the module at all — a comment promising `errors.Is(err, vision.ErrIPBanned)` to
 consumers who cannot import `internal/`.
 
-Two conditions deliberately have **no** sentinel. A 5xx from the REST endpoint
+One condition deliberately has **no** sentinel. A 5xx from the REST endpoint
 reaches the caller unrecognised, because "Binance's side failed" is a state this
 vocabulary does not describe and mislabelling it as either the caller's bug or a
 gap in the calendar is worse than leaving it plain.
@@ -1847,9 +1847,9 @@ gap in the calendar is worse than leaving it plain.
 Exceeding the REST page cap (`maxRESTPages`, a thousand pages of a thousand
 candles per fetch) wraps `ErrInvalidRequest`. It is a limit on the request's
 range: nothing about the data is wrong, and the caller's fix is to split the
-range and fetch it in parts. It differs from the other causes of that sentinel
-in one way, which `errors.go` documents: it is detected only after the pages
-have been fetched, so it costs REST requests and quota. The budget and the
+range and fetch it in parts. Like a REST 400 refusal, and unlike the
+other causes of that sentinel, it is detected only after REST I/O, so it costs
+requests and quota; `errors.go` documents both. The budget and the
 cursor are unchanged. It was untyped until the 2026-12-01 review (finding 6),
 which left `errors.Is(err, ErrInvalidRequest)` false for a range that was
 simply too large.

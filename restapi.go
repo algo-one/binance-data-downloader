@@ -65,9 +65,9 @@ const restPageSize = vision.MaxKlinesLimit
 // magnitude beyond either, and still a number rather than a hope.
 //
 // Reaching it is a limit on the request's range, so the error wraps
-// [ErrInvalidRequest]: splitting the range is the caller's fix. Unlike the
-// other causes of that sentinel, this one is found only after the pages have
-// been fetched.
+// [ErrInvalidRequest]: splitting the range is the caller's fix. Like a REST 400
+// refusal, and unlike the other causes of that sentinel, this one is found only
+// after REST requests have been spent.
 const maxRESTPages = 1000
 
 // restWeightWarnThreshold is the used-weight reading past which a fetch says so

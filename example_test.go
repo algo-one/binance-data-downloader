@@ -591,8 +591,8 @@ func Example_errors() {
 		log.Print("slow down: ", err)
 
 	case errors.Is(err, binancedata.ErrInvalidRequest):
-		// The request itself is wrong, and no network round trip was spent
-		// finding out. Retrying is pointless; fix the request.
+		// The request itself is wrong, usually found without any network
+		// round trip. Retrying is pointless; fix the request.
 		log.Fatal("bad request: ", err)
 
 	case errors.Is(err, binancedata.ErrNotAvailable):
