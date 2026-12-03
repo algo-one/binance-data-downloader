@@ -142,11 +142,16 @@ require (
 // Dependencies of dependencies. `go mod tidy` maintains this block; nothing
 // here is imported by this module's own code.
 //
-// klauspost/compress is ahead of the v1.17.9 parquet-go asks for, deliberately:
-// that version carries GO-2026-5841, and v1.18.7 is the fix. Go resolves a
-// dependency to the highest version anyone in the graph requires, so raising it
-// here is enough. govulncheck reports it as uncalled either way; it is fixed
-// rather than waived because it was free to fix.
+// klauspost/compress and andybalholm/brotli are both ahead of what parquet-go
+// asks for, deliberately. Go resolves a dependency to the highest version
+// anyone in the graph requires, so raising them here is enough.
+//   - klauspost/compress: v1.18.7 closed GO-2026-5841 (parquet-go asks for
+//     v1.17.9); v1.20.2 closes GO-2026-6865, which govulncheck found called
+//     through parquet-go's gzip codec.
+//   - andybalholm/brotli: v1.2.7 closes GO-2026-6888, found called through
+//     parquet-go's brotli codec (parquet-go asks for v1.1.1).
+// Both landed after v0.2.0 was built with the scan red; see the Releases
+// section of docs/architecture.md.
 //
 // golang.org/x/sys used to sit here, on v0.47.0, which closes GO-2026-5024. It
 // sat at v0.38.0 with that advisory open through Stage 5, because the fix
@@ -155,9 +160,9 @@ require (
 // other reasons and this came along for free. It is a direct dependency now; see
 // the require block above.
 require (
-	github.com/andybalholm/brotli v1.1.1 // indirect
+	github.com/andybalholm/brotli v1.2.7 // indirect
 	github.com/google/uuid v1.6.0 // indirect
-	github.com/klauspost/compress v1.18.7 // indirect
+	github.com/klauspost/compress v1.20.2 // indirect
 	github.com/parquet-go/bitpack v1.0.0 // indirect
 	github.com/parquet-go/jsonlite v1.0.0 // indirect
 	github.com/pierrec/lz4/v4 v4.1.21 // indirect

@@ -52,7 +52,7 @@ update that table *and* the one in the plan file.
   `time` package a fake clock, so assertions are on exact durations and cost no
   real time. Bubbles and real network calls do not mix, so tests driving an
   `httptest.Server` keep the injected clock.
-- `go.mod` declares Go 1.25.0 as the floor; mise pins 1.26.6 for development. A
+- `go.mod` declares Go 1.25.0 as the floor; mise pins 1.26.11 for development. A
   CI job builds with real 1.25, so do not use newer language or stdlib features
   without raising the floor deliberately. The floor has moved twice: to 1.24.9
   by parquet-go in Stage 5 (a dependency's own floor becomes ours, so check what
