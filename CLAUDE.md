@@ -59,6 +59,29 @@ update that table *and* the one in the plan file.
   `go get` did to the `go` directive before committing) and to 1.25.0 in
   Stage 6, deliberately, for `testing/synctest`.
 
+## Commit messages
+
+Use [Conventional Commits](https://www.conventionalcommits.org/):
+`type(scope): summary`, for example `fix(cache): keep the lock across rename`.
+goreleaser groups the release notes by `type` (see `changelog` in
+`.goreleaser.yaml`), so the prefix decides where a commit appears.
+
+| Type | Use for | In release notes |
+| --- | --- | --- |
+| `feat` | New behaviour a user can see | Features |
+| `fix` | A bug fix | Fixes |
+| `perf` | Faster or smaller, same behaviour | Performance |
+| `docs` | Documentation only | Documentation |
+| `refactor`, `build` | Code or build changes with no behaviour change | Other |
+| `test`, `chore`, `ci` | Tests, tooling, CI | Left out |
+
+- The scope is optional. Use a package or area name: `cache`, `cli`,
+  `vision`, `release`.
+- Write the summary in the imperative, lower case after the colon, with no
+  full stop.
+- Mark a breaking change with `!` (`feat(cli)!: ...`) and explain it in the
+  body.
+
 ## Commands
 
 Tooling is managed with [mise](https://mise.jdx.dev/). Run `mise tasks` for the

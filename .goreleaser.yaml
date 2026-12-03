@@ -114,18 +114,53 @@ snapshot:
   version_template: "{{ incpatch .Version }}-SNAPSHOT-{{ .ShortCommit }}"
 
 changelog:
-  # Built from the commit subjects between this tag and the last one — every one
-  # of them, with nothing filtered out.
+  # Built from the commit subjects between this tag and the last one, grouped
+  # by their Conventional Commits prefix (`feat(cache): ...`, `fix: ...`). The
+  # convention itself is written down in CLAUDE.md.
   #
-  # goreleaser's `filters.exclude` block would normally sit here holding the
-  # conventional-commit prefixes `^docs:`, `^test:` and `^chore:`. It did, and
-  # it was removed: those regexes match against the commit subject, and this
-  # repository writes `Stage 9: documentation`, so not one of them ever fired.
-  # A filter that excludes nothing is worse than no filter at all, because the
-  # changelog then reads as curated when it is not. Curating it means changing
-  # the commit convention first; until that happens, this is every commit.
+  # An earlier version of this file had exclude filters for `^docs:`, `^test:`
+  # and `^chore:` while the commits were written as `Stage 9: documentation`.
+  # Not one filter ever matched, and the changelog read as curated when it was
+  # not, so they were removed. They are back now because the commit
+  # convention changed first. Commits from before the change have no prefix
+  # and land in "Other"; edit the draft's notes by hand for that release.
+  #
+  # Each regexp allows an optional scope in parentheses and an optional `!`,
+  # which Conventional Commits uses to mark a breaking change:
+  #   ^feat          the type
+  #   (\(.+\))?      an optional scope, e.g. (cache)
+  #   !?             an optional breaking-change marker
+  #   :              the separator
   use: git
   sort: asc
+  # Show 7-character commit hashes, the same length `git log --oneline` uses.
+  abbrev: 7
+  filters:
+    exclude:
+      # Work that does not change what a user downloads or runs. Left out so
+      # the notes stay readable. They remain in `git log`.
+      - "^Merge branch"
+      - '^chore(\(.+\))?!?:'
+      - '^test(\(.+\))?!?:'
+      - '^ci(\(.+\))?!?:'
+  # Groups are tried in `order`; a commit goes in the first group whose regexp
+  # matches. The last group has no regexp, so it catches everything left:
+  # refactor, build, and any commit without a prefix.
+  groups:
+    - title: Features
+      regexp: '^feat(\(.+\))?!?:'
+      order: 0
+    - title: Fixes
+      regexp: '^fix(\(.+\))?!?:'
+      order: 1
+    - title: Performance
+      regexp: '^perf(\(.+\))?!?:'
+      order: 2
+    - title: Documentation
+      regexp: '^docs(\(.+\))?!?:'
+      order: 3
+    - title: Other
+      order: 999
 
 release:
   # Created as a draft, never published outright. A release is the one action in

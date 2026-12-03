@@ -1796,6 +1796,11 @@ version is strict semver above every existing tag, the tag is new on origin
 too, and `goreleaser check` passes. It then asks before it pushes an annotated
 tag. The source is `internal/releasetag`.
 
+The draft's notes list the commits since the previous tag, grouped by their
+Conventional Commits prefix: Features (`feat`), Fixes (`fix`), Performance
+(`perf`), Documentation (`docs`) and Other. `chore`, `test` and `ci` commits
+are left out. The convention is in `CLAUDE.md`.
+
 The config is exercised at two depths before a tag ever needs it.
 `mise run release:check` validates it in about a second and is part of
 `mise run ci`, so a broken config fails the push that broke it.
