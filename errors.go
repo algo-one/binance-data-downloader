@@ -56,8 +56,14 @@ var (
 	// unknown interval, a malformed symbol, a start after its end, an interval
 	// Binance does not publish at the granularity being asked for.
 	//
-	// This error is always the caller's to fix, and it is always cheap: no
-	// network round trip is spent discovering it.
+	// This error is always the caller's to fix, and it is almost always
+	// cheap: no network round trip is spent discovering it.
+	//
+	// One case is found only after REST I/O. A range whose REST part needs
+	// more pages than one fetch allows (a thousand pages of a thousand
+	// candles) fails with this error once those pages have been fetched. The
+	// fix is to split the range and fetch it in parts; retrying the same range
+	// fails the same way.
 	ErrInvalidRequest = errors.New("invalid request")
 
 	// ErrNotAvailable reports that Binance does not have the requested data —

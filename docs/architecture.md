@@ -1842,9 +1842,17 @@ consumers who cannot import `internal/`.
 Two conditions deliberately have **no** sentinel. A 5xx from the REST endpoint
 reaches the caller unrecognised, because "Binance's side failed" is a state this
 vocabulary does not describe and mislabelling it as either the caller's bug or a
-gap in the calendar is worse than leaving it plain. Exceeding the REST page cap
-is likewise untyped: it is a resource bound rather than a diagnosis, and the
-caller's move is to split the range, not to give up on it.
+gap in the calendar is worse than leaving it plain.
+
+Exceeding the REST page cap (`maxRESTPages`, a thousand pages of a thousand
+candles per fetch) wraps `ErrInvalidRequest`. It is a limit on the request's
+range: nothing about the data is wrong, and the caller's fix is to split the
+range and fetch it in parts. It differs from the other causes of that sentinel
+in one way, which `errors.go` documents: it is detected only after the pages
+have been fetched, so it costs REST requests and quota. The budget and the
+cursor are unchanged. It was untyped until the 2026-12-01 review (finding 6),
+which left `errors.Is(err, ErrInvalidRequest)` false for a range that was
+simply too large.
 
 ## Correctness requirements
 

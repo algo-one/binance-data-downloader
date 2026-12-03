@@ -63,6 +63,11 @@ const restPageSize = vision.MaxKlinesLimit
 // archive of 1s candles is 86,400 candles, or 87 pages, and the tail past the
 // frontier is a day or two of the same. A thousand pages is an order of
 // magnitude beyond either, and still a number rather than a hope.
+//
+// Reaching it is a limit on the request's range, so the error wraps
+// [ErrInvalidRequest]: splitting the range is the caller's fix. Unlike the
+// other causes of that sentinel, this one is found only after the pages have
+// been fetched.
 const maxRESTPages = 1000
 
 // restWeightWarnThreshold is the used-weight reading past which a fetch says so
@@ -161,6 +166,11 @@ type restFetcher struct {
 	// surface it as an option on NewLoader without this file changing.
 	includePartial bool
 
+	// maxPages overrides [maxRESTPages] when positive. It is a test seam, so a
+	// test can reach the page budget without serving a million candles; the
+	// Loader leaves it zero.
+	maxPages int
+
 	// logger is where the used-weight diagnostic goes. It is never nil —
 	// loader.go passes the configured one, which defaults to a discarding
 	// handler — so there is no nil check at the call site, for the reason
@@ -249,22 +259,22 @@ func (f restFetcher) klines(ctx context.Context, ref restRef, now time.Time) ([]
 
 	cursor := ref.Start
 
+	maxPages := maxRESTPages
+	if f.maxPages > 0 {
+		maxPages = f.maxPages
+	}
+
 	for page := 1; cursor.Before(ref.End); page++ {
-		if page > maxRESTPages {
-			// Untyped, deliberately. This is a resource bound rather than a
-			// diagnosis: nothing about the data is wrong, there is merely more
-			// of it than one REST fetch is willing to page through.
-			//
-			// It was ErrCorruptArchive, which claims Binance published bytes
-			// this library cannot understand and tells the caller that retrying
-			// is pointless. Half of that is even true — a retry does hit the
-			// same cap — but it would have a caller give up on data that is
-			// perfectly fine and merely large, and Stage 7 is the layer that
-			// could instead split the range and ask again. ErrInvalidRequest is
-			// no better: errors.go promises it costs no network round trip, and
-			// this one costs a thousand.
+		if page > maxPages {
+			// The range is too large for one REST fetch. Nothing about the
+			// data is wrong, so this is not ErrCorruptArchive, which would
+			// tell the caller to give up on data that is merely large. The
+			// caller can fix it by splitting the range, which is what
+			// ErrInvalidRequest means; errors.go notes that this one is
+			// detected only after the pages were spent. A retry of the same
+			// range hits the same limit.
 			return nil, fmt.Errorf("%s: still incomplete after %d pages of %d candles; "+
-				"split the range and fetch it in parts", ref, maxRESTPages, restPageSize)
+				"split the range and fetch it in parts: %w", ref, maxPages, restPageSize, ErrInvalidRequest)
 		}
 
 		got, err := f.api.Klines(ctx, vision.KlineQuery{

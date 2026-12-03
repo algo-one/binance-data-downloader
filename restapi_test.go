@@ -234,6 +234,101 @@ func TestRESTPaginatesWholeRange(t *testing.T) {
 	}
 }
 
+// TestRESTPageBudget checks the pagination limit and how its failure is
+// classified (finding 6 of the 2026-12-01 review).
+//
+// The budget is lowered through the maxPages seam so that the test needs a few
+// thousand candles rather than a million. A range that fits the budget exactly
+// still succeeds. A range one candle larger stops after exactly the budgeted
+// number of requests and reports ErrInvalidRequest, which tells the caller to
+// split the range. It must not look like a throttle, a gap in the calendar, or
+// a corrupt response, because each of those would send the caller to the
+// wrong fix.
+func TestRESTPageBudget(t *testing.T) {
+	t.Parallel()
+
+	const budget = 3
+
+	start := utc(2024, 1, 15)
+
+	tests := []struct {
+		name      string
+		candles   int
+		wantErr   bool
+		wantCalls int32
+	}{
+		{
+			name:      "a range of exactly the budget succeeds",
+			candles:   budget * restPageSize,
+			wantCalls: budget,
+		},
+		{
+			name:      "one candle over the budget is a request to split",
+			candles:   budget*restPageSize + 1,
+			wantErr:   true,
+			wantCalls: budget,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			rows := makeKlines(start, time.Minute, tc.candles)
+			end := start.Add(time.Duration(tc.candles) * time.Minute)
+
+			var calls atomic.Int32
+
+			f := newTestRESTFetcher(t, serveKlines(rows, &calls))
+			f.maxPages = budget
+
+			got, err := f.klines(t.Context(), restRef{
+				Market: MarketSpot, Symbol: "BTCUSDT", Interval: Interval1m, Start: start, End: end,
+			}, end)
+
+			if n := calls.Load(); n != tc.wantCalls {
+				t.Errorf("made %d requests, want %d", n, tc.wantCalls)
+			}
+
+			if !tc.wantErr {
+				if err != nil {
+					t.Fatalf("klines: %v", err)
+				}
+
+				if len(got) != tc.candles {
+					t.Errorf("got %d candles, want %d", len(got), tc.candles)
+				}
+
+				return
+			}
+
+			if err == nil {
+				t.Fatalf("got %d candles and no error, want the page budget to stop the fetch", len(got))
+			}
+
+			if got != nil {
+				t.Errorf("got %d candles alongside the error, want none", len(got))
+			}
+
+			if !errors.Is(err, ErrInvalidRequest) {
+				t.Errorf("error %v does not wrap %v", err, ErrInvalidRequest)
+			}
+
+			for _, notWant := range []error{ErrRateLimited, ErrIPBanned, ErrNotAvailable, ErrCorruptArchive, ErrChecksum} {
+				if errors.Is(err, notWant) {
+					t.Errorf("error %v should not wrap %v", err, notWant)
+				}
+			}
+
+			// The advice is part of the contract: the message is how a CLI
+			// user learns what to do.
+			if !strings.Contains(err.Error(), "split the range") {
+				t.Errorf("error %q does not advise splitting the range", err)
+			}
+		})
+	}
+}
+
 // TestRESTStopsAtTheLastClosedCandle is the partial-candle rule.
 //
 // The endpoint always returns the interval in progress, whose volume and close
