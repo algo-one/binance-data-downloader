@@ -23,14 +23,24 @@ on:
   # Adds a "Run workflow" button on the Actions tab, so the scan can also be
   # run on demand — for example right after a Go security announcement.
   workflow_dispatch:
+  # Lets another workflow run this whole file as one of its jobs. The release
+  # workflow uses it, so a tag is built only after every job below has passed
+  # on the tagged commit — the vulnerability scan included. See release.yml.
+  workflow_call:
 
 # Grant the workflow no more than it needs. GitHub's default token is broader.
 permissions:
   contents: read
 
 # Cancel an in-progress run when a newer commit is pushed to the same branch.
+#
+# The "-ci-" in the middle is needed for workflow_call. Inside a called
+# workflow, `github.workflow` is the *caller's* name, so without it this group
+# would be "Release-refs/tags/v0.2.1" — the same group release.yml itself
+# holds. GitHub then cancels or blocks one of the two, and the release never
+# starts.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

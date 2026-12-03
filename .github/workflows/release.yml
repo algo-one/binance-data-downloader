@@ -22,12 +22,12 @@ on:
     # goreleaser's `prerelease: auto` then marks the -rc1 kind as a prerelease.
     tags: ["v*"]
 
-# goreleaser needs to create a release and upload files to it, which is a
-# write to the repository's contents. Nothing else: no packages, no issues.
-# This is the only workflow in the repository with a write permission, which is
-# why it lives in its own file rather than as a job in ci.yml.
+# The workflow as a whole may only read. The release job below raises this to
+# a write, because goreleaser creates a release and uploads files to it. The
+# CI jobs it calls first keep read-only access: a called workflow can never
+# have more than its caller grants, and here the caller grants it nothing more.
 permissions:
-  contents: write
+  contents: read
 
 # Two pushes of the same tag must not race to create the same release. Unlike
 # CI, an in-progress run is *not* cancelled: a half-uploaded release is worse
@@ -37,8 +37,25 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Every job in ci.yml, run on the tagged commit: format, lint and race tests
+  # on Linux and macOS, the build with the oldest supported Go, and the
+  # vulnerability scan. `uses` runs another workflow file as a job; this works
+  # because ci.yml lists `workflow_call` among its triggers.
+  #
+  # A tag may sit on a commit CI has never seen, so this cannot rely on an
+  # earlier CI run. And the vulnerability scan must be part of it: v0.2.0 was
+  # built while the scan was red, because an earlier version of this file ran
+  # only `mise run ci`, which does not include the scan.
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   release:
+    # `needs` makes this job wait for the ci job above, and skips it unless
+    # every job inside ci.yml succeeded. One red job means no release.
+    needs: ci
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v6
         with:
@@ -49,15 +66,9 @@ jobs:
 
       - uses: jdx/mise-action@v4
 
-      # Run the full CI suite on the exact commit being released. ci.yml only
-      # runs on pushes to main and on pull requests, so a tag placed on a
-      # commit that never went through either would otherwise ship untested.
-      # This costs a few minutes per release, which is cheap.
-      - run: mise run ci
-
       - run: mise run release
         env:
           # The token GitHub creates for this run. goreleaser uses it to talk
-          # to the GitHub API. Its power is exactly the `permissions` block
-          # above, and it expires when the job ends.
+          # to the GitHub API. Its power is exactly this job's `permissions`
+          # block, and it expires when the job ends.
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

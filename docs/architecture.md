@@ -1784,9 +1784,12 @@ resting on a pure-Go source built with `CGO_ENABLED=0`. Windows is absent on
 firmer ground: the cache layer touches paths and file permissions, which is
 where platforms actually diverge.
 
-Pushing a `v*` tag runs `.github/workflows/release.yml`. It runs `mise run ci`
-on the tagged commit — a tag need not sit on a commit CI has seen — and then
-`mise run release`, which uploads the archives to a **draft** GitHub release.
+Pushing a `v*` tag runs `.github/workflows/release.yml`. It first runs every
+job in `ci.yml` on the tagged commit — a tag need not sit on a commit CI has
+seen — including the minimum-Go build and the vulnerability scan. Only when all
+of them pass does it run `mise run release`, which uploads the archives to a
+**draft** GitHub release. (`v0.2.0` was built while the scan was red, because
+the release then ran only `mise run ci`, which leaves the scan out.)
 Publishing it is a click on GitHub, by hand, because a published release is the
 one thing here that cannot be quietly undone.
 
