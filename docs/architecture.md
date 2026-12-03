@@ -1347,13 +1347,14 @@ a parquet file whose footer was never written is not a parquet file. A second
 run replaces the file rather than refusing, because running a download twice is
 the documented way to check the cache and must produce byte-identical output.
 
-**The clock is read in `buildRequest`.** It is the only place in the project
-that reads one inside logic, and the layer where that is correct: everything
-below takes its time as a parameter precisely so the reading happens once, at
-the edge. `Request` documents a preference for leaving `End` zero, which is
-right for a long-running process that stores a request and wrong for a CLI —
-resolving it here is what makes the generated file name, the summary line and
-the candles describe the same instant.
+**The clock is read once, in `runDownload`.** It reads `time.Now().UTC()` at
+the command boundary and passes that instant to `buildRequests`, so no logic
+below the edge reads a clock: everything takes its time as a parameter. One
+reading serves the whole invocation, so every download in a multi-symbol run
+shares the same default `-end`. `Request` documents a preference for leaving
+`End` zero, which is right for a long-running process that stores a request and
+wrong for a CLI — resolving it at the edge is what makes the generated file
+name, the summary line and the candles describe the same instant.
 
 **`bmd verify` walks tier 1 only.** Tier 2 is checked on every read against the
 archive's hash and the codec version, and rebuilt when either fails, so it is

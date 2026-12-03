@@ -492,7 +492,9 @@ func buildRequests(
 	//
 	// now comes from the caller rather than the clock, so this stays
 	// deterministic under test (CLAUDE.md: time is injected into logic).
-	to := now
+	// UTC here, not in the caller, so a file name derived from End is never
+	// formatted in a local zone whatever instant the caller passes.
+	to := now.UTC()
 
 	if end != "" {
 		if to, err = parseEnd(end); err != nil {
