@@ -343,7 +343,7 @@ func downloadOne(
 	// no reason for the whole range to exist at once — five years of minute
 	// candles is about 820 MB of Kline, and this way the CLI's memory use is
 	// set by the output buffer rather than by the range asked for.
-	rows, err := dest.writeTo(stdout, opts.encode, l.Stream(ctx, req))
+	rows, err := dest.writeTo(ctx, stdout, opts.encode, l.Stream(ctx, req))
 	if err != nil {
 		return 0, err
 	}

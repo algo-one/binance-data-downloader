@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"flag"
 	"io"
@@ -327,7 +328,7 @@ func TestWriteFileAtomicallyLeavesNothingBehindOnFailure(t *testing.T) {
 
 	boom := errors.New("boom")
 
-	err := writeFileAtomically(path, func(w io.Writer) error {
+	err := writeFileAtomically(t.Context(), path, func(w io.Writer) error {
 		if _, err := io.WriteString(w, "a partial file\n"); err != nil {
 			return err
 		}
@@ -376,7 +377,7 @@ func TestWriteFileAtomicallyReplacesAnExistingFile(t *testing.T) {
 		return err
 	}
 
-	if err := writeFileAtomically(path, write); err != nil {
+	if err := writeFileAtomically(t.Context(), path, write); err != nil {
 		t.Fatalf("writeFileAtomically: %v", err)
 	}
 
@@ -387,6 +388,80 @@ func TestWriteFileAtomicallyReplacesAnExistingFile(t *testing.T) {
 
 	if string(got) != "new\n" {
 		t.Errorf("file = %q, want it fully replaced with %q", got, "new\n")
+	}
+}
+
+// TestWriteFileAtomicallyHonorsCancellation covers a Ctrl-C that lands after
+// the encoder has finished writing the temporary file but before it is renamed
+// into place. The encoder itself returned nil, so only the context says the
+// command was interrupted; publishing anyway would replace a previous good
+// file with output from a run the user stopped.
+func TestWriteFileAtomicallyHonorsCancellation(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		existing string // "" means there is no destination file beforehand
+	}{
+		{name: "no existing destination"},
+		{name: "existing destination is preserved", existing: "the previous download\n"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			path := filepath.Join(dir, "out.csv")
+
+			if tt.existing != "" {
+				if err := os.WriteFile(path, []byte(tt.existing), 0o644); err != nil {
+					t.Fatalf("seeding the file: %v", err)
+				}
+			}
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			err := writeFileAtomically(ctx, path, func(w io.Writer) error {
+				if _, err := io.WriteString(w, "output from the interrupted run\n"); err != nil {
+					return err
+				}
+
+				// The encoder finished cleanly; the interruption arrives
+				// between its last write and publication.
+				cancel()
+
+				return nil
+			})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("error = %v, want context.Canceled", err)
+			}
+
+			got, readErr := os.ReadFile(path)
+
+			switch {
+			case tt.existing == "" && !errors.Is(readErr, os.ErrNotExist):
+				t.Errorf("the destination exists after a canceled write; content %q, err = %v", got, readErr)
+			case tt.existing != "" && readErr != nil:
+				t.Errorf("reading the existing destination: %v", readErr)
+			case tt.existing != "" && string(got) != tt.existing:
+				t.Errorf("destination = %q, want the previous file %q intact", got, tt.existing)
+			}
+
+			// The temporary file is gone: only the destination, if it
+			// existed, may remain.
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatalf("reading the directory: %v", err)
+			}
+
+			for _, e := range entries {
+				if e.Name() != filepath.Base(path) {
+					t.Errorf("leftover file %q after a canceled write", e.Name())
+				}
+			}
+		})
 	}
 }
 

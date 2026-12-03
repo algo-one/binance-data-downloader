@@ -296,14 +296,16 @@ func outputName(req binancedata.Request, format string) string {
 // exist or holds a whole file.
 //
 // Standard output gets no such protection, because there is nothing to rename.
-func (d destination) writeTo(stdout io.Writer, encode encoder, seq iter.Seq2[binancedata.Kline, error]) (int, error) {
+// ctx is the command's context: a file is not published once it has ended, so
+// an interrupted run never replaces a previous download.
+func (d destination) writeTo(ctx context.Context, stdout io.Writer, encode encoder, seq iter.Seq2[binancedata.Kline, error]) (int, error) {
 	if d.isStdout() {
 		return encode(stdout, seq)
 	}
 
 	var rows int
 
-	err := writeFileAtomically(d.path, func(w io.Writer) error {
+	err := writeFileAtomically(ctx, d.path, func(w io.Writer) error {
 		var err error
 		rows, err = encode(w, seq)
 
@@ -325,7 +327,18 @@ func (d destination) writeTo(stdout io.Writer, encode encoder, seq iter.Seq2[bin
 // are protecting. The cache is defending its own invariants and syncs the
 // directory afterwards, and a user's output file does not need a durability
 // guarantee that survives losing power.
-func writeFileAtomically(path string, write func(io.Writer) error) (err error) {
+//
+// Cancellation is checked before the temporary file is created and again just
+// before the rename. The second check matters because an encoder can finish
+// cleanly after the user pressed Ctrl-C (the last candles were already
+// buffered), and renaming then would publish output from a run the user
+// stopped, possibly over a previous good file. Once the rename starts it is a
+// single syscall and is allowed to finish.
+func writeFileAtomically(ctx context.Context, path string, write func(io.Writer) error) (err error) {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("not writing %s: %w", path, err)
+	}
+
 	dir := filepath.Dir(path)
 
 	// The pattern starts with a dot so the temporary file is hidden, and
@@ -369,6 +382,12 @@ func writeFileAtomically(path string, write func(io.Writer) error) (err error) {
 
 	if err = os.Chmod(name, outputFilePerm); err != nil {
 		return fmt.Errorf("setting permissions on %s: %w", name, err)
+	}
+
+	// The publication boundary. Returning here leaves any existing file at
+	// path untouched, and the deferred cleanup removes the temporary file.
+	if err = ctx.Err(); err != nil {
+		return fmt.Errorf("not publishing %s: %w", path, err)
 	}
 
 	if err = os.Rename(name, path); err != nil {
