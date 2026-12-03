@@ -10,14 +10,14 @@ never substitute another document. Resolve relative source references against th
 original plan's directory and use canonical absolute binding paths. An unavailable binding
 source is a blocked adoption, not permission to omit it. Do not invent a brief.
 
-Select the name using Plan names in the [planning workflow](workflow.md#plan-names) and report it with the returned managed path. Inspect existing status and
+Select the name using Plan names in [drafting and plan records](drafting.md#plan-names) and report it with the returned managed path. Inspect existing status and
 checkout binding first. Never replace another work, switch a binding, reset review
 history or discard obligations merely to adopt a plan. If the same work already
 contains the exact plan bytes, bindings and stages, reuse it without republishing;
 otherwise stop and explain that revising an existing plan or explicitly selecting
 another work is needed. `--no-review` cannot disable an already requested review.
 
-For a new work, follow Establishing records in the [planning workflow](workflow.md#establishing-records) with the exact original Markdown bytes
+For a new work, follow Establishing records in [drafting and plan records](drafting.md#establishing-records) with the exact original Markdown bytes
 as `plan_content` and omit `plan` so the CLI publishes its default managed copy.
 Omit `plan_guidance`. The first later writing operation resolves guidance.
 Do not rewrite, summarize, normalize formatting, add provenance to the plan, or

@@ -231,7 +231,10 @@ followed by the usual summary:
 
 At other stops, ask for the complete finding list when you want it. The CLI's
 `findings` inspection retains the full list; its JSON also includes latest saved
-writer advisory dispositions with result references. A missing report never
+writer advisory dispositions with result references. Its `--open` option narrows
+the list to open blockers and missing reports, and `--finding ID` shows one
+current finding with its evidence and full response; `--finding stage-01/R1-A1-F1`
+reaches a finding of an earlier stage, because IDs restart in each scope. A missing report never
 counts as a clean review. A pre-existing finding is a defect in code the build
 did not change; it does not block, and the final report lists it as a follow-up
 candidate for sf-review or sf-build. One blocks only when the plan depends on
@@ -254,6 +257,24 @@ A finding that is wrong only because of something the reviewer could not see,
 such as a convention agreed in conversation, also stops for your answer. The
 fixer then quotes your recorded answer in its response so the verifier can read
 it.
+
+## See focused checks and final evidence
+
+```text
+$sf-build fix
+```
+
+For a retry bug, the fixer runs a check for that case while editing. The check
+prints the failing assertion and exits nonzero when it reproduces the duplicate.
+After the fix, the same check passes. The fixer edits the related error handling
+and then runs the affected required checks on the final content, keeping the
+commands, outcomes and decisive output in the result. A required check that
+fails or is skipped stays visible with its status and supporting evidence.
+
+A reviewer can reuse the reported pass when the tree and context match, while
+independently assessing coverage. If the reviewer suspects a second write path,
+they reread the supporting lines and may run a targeted check with that concern
+stated. The final review still covers the whole feature.
 
 ## Execute ordered stages
 
@@ -288,6 +309,52 @@ blocking findings are open check the fix:
 Stage 2 round 2 (verification): workflow verifies R1-A3-F1 and checks the fix.
 Grouped: R1-A1-F2 and R1-A4-F1 report the same defect as R1-A3-F1.
 ```
+
+## Read the plan for an active stage
+
+In the writer's frozen assignment, the plan path can also appear in the source
+map. This excerpt shows a writer assigned to the second stage of a CSV export.
+
+```json
+{
+  "assignment": {
+    "scope": "stage-02",
+    "plan": {
+      "path": "/repo/.sf/plans/export.md",
+      "blob": "<plan SHA-256>",
+      "sources": {
+        "/repo/.sf/plans/export.md": "<plan SHA-256>",
+        "/repo/docs/export-brief.md": "<brief SHA-256>"
+      }
+    },
+    "stage": {
+      "name": "export-command",
+      "goal": "Expose the serializer through the export command",
+      "detail": "detailed"
+    }
+  }
+}
+```
+
+The plan puts rules that apply to every stage under Shared requirements,
+including the export's stable row order. Each stage labels its local rules, and
+the Export command section points to the serializer contract in stage 1.
+After verifying both files against their frozen hashes, the writer matches the
+assigned name and goal to Export command. The writer reads that section,
+the Shared requirements and owner approval entries, and the serializer contract
+in stage 1 by range. The plan's repeated path still refers to one plan.
+The writer reads the separate export brief in full and checks the applicable
+owner decisions and approval criteria before editing.
+
+An adopted plan might weave milestones, tradeoffs and shared requirements into
+a single narrative. If the staged writer cannot reliably locate the active
+stage and shared material, it reads the whole managed plan and the full
+separately bound original. Full reading also applies when stage headings are
+clear but the plan gives no reliable indication of which rules apply across
+stages. For example, the only instruction to preserve stable row order may
+appear in the stage 1 prose with no pointer from the export command stage.
+Reading the whole plan in that case exposes the requirement before the writer
+edits the command.
 
 ## Report prerequisites and installation problems
 

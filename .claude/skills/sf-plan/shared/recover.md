@@ -14,9 +14,10 @@ continuation boundary.
 ## Recovery call
 
 Resolve the existing project/work/records binding, executable compatibility and
-skill drift using the calling workflow. Read `sf status --project ROOT --work ID --json`
-and inspect actual HEAD, index, dirty files, commits, plan, accepted records,
-publication outcomes, unfinished assignments and their result files. Preserve
+skill drift using the calling workflow. Read
+`sf status --project ROOT --work ID --full --json` (with history and full frozen
+assignments) and inspect actual HEAD, index, dirty files, commits, plan, accepted
+records, publication outcomes, unfinished assignments and their result files. Preserve
 partial edits; neither a dirty tree nor unknown worker stop blocks ownership
 recovery. Stop on ambiguous work, `guard.error`, corrupt records or conflicting
 bindings; never switch work or records to bypass ownership. For command details

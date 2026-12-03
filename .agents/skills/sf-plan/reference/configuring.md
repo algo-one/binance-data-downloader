@@ -44,6 +44,14 @@ review current, as long as that commit changes no other file. Committing an
 edited binding file changes the plan and needs a new review. See
 [plan review snapshots and reassessment](cli.md#plan-review-stages-and-handoff).
 
+For a staged plan, give each stage a deliverable that fits a focused
+implementation pass and independent review. Detail it up front when the
+requirements are known. Put shared requirements where writers can find them
+and point from each stage to the earlier deliverables and constraints it depends
+on. Keep the plan's Markdown layout flexible. See [stage rules and later
+detailing](cli.md#plan-review-stages-and-handoff) and [writer plan
+reading](cli.md#writer-plan-reading).
+
 ## Owner approval criteria
 
 Add an approvals prompt to the selected configuration when the project has
@@ -91,6 +99,11 @@ Use `--one-stage` to stop after one numbered stage passes. The file needs no
 prior `sf-plan` adoption. Existing work retains its configuration
 and review history. Exact path, selection and review rules:
 [build plan-file input](cli.md#build-skill-plan-file-input).
+
+During a build, the writer uses focused automated checks while editing and runs
+all required checks on final content unless matching passing evidence is
+available. Reviewers independently assess coverage and reuse matching evidence.
+See [worker check rules](cli.md#worker-checks-and-result-validation).
 
 ## This repository's plan team
 
@@ -342,7 +355,11 @@ stop on an unresolved blocker or unanswered decision first show every finding
 grouped by reviewer. `sf-plan` review and revision stops summarize the outcome,
 outstanding blockers, missing reviews and owner decisions. The `sf-review`
 result shows every finding grouped by scope and reviewer. To inspect the
-complete list, run `sf findings --project ROOT --work ID`. See
+complete list, run `sf findings --project ROOT --work ID`; add `--open` for only
+the open blocking findings and missing reports, or `--finding ID` (repeatable)
+for one current finding with its evidence and full response; use
+`--finding SCOPE/ID` (for example `stage-01/R1-A1-F1`) for a finding of an
+earlier stage or plan review, because finding IDs restart in every scope. See
 [the findings reference](cli.md#plan-review-stages-and-handoff) for the statuses
 and JSON fields.
 The list grants no pass; reviewer IDs and kinds come from the configured team.
@@ -508,8 +525,11 @@ unfinished slots, releases ownership and stops. See [skill recovery commands](cl
 Preparing part of a team freezes the entire selected team's execution values and,
 for builds, both writer roles; later subsets and replacements of the same
 invocation reuse that profile. The profile is frozen per group, not per round, so
-a round can finish under another harness; status, handoff, `sf findings` and the
-review export list each round's profiles and mark a mixed round.
+a round can finish under another harness; status text, `sf status --full --json`,
+handoff, `sf findings` and the review export list each round's profiles and mark
+a mixed round. JSON `status` and `gate` print a compact view by default; add
+`--full` for history and full frozen assignments
+([status and gate](cli.md#status-and-gate)).
 Only the workers being prepared receive runtime preflight. Recovery releases its
 own takeover guard; acquire a new guard before preparing workers. A guard that
 prepared nothing releases with `no_dispatch`. Follow the shared

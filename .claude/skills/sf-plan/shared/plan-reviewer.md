@@ -54,8 +54,8 @@ Specialists assess assigned findings and related edits in their remit. The
 general reviewer checks the edit's effects on prior coverage and the attributed
 resolutions in `plan_delta.verified`. In a substantive general report, set
 `result.plan_delta` to `carry` if the earlier coverage and verified resolutions
-still apply, or `full` if a shared contract or assumption changed, earlier
-evidence may be invalid, or the impact is unclear. Explain the verdict in
+still apply, or `full` if a shared contract, assumption or stage boundary
+changed, earlier evidence may be invalid, or the impact is unclear. Explain the verdict in
 `report` and raise concrete problems in `findings`. Specialists and blocked or
 failed reports omit the verdict.
 

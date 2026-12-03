@@ -89,11 +89,15 @@ Without `data.approvals`, write no such section.
   evidence needed, success condition and consequence if the approach fails. Inspect
   available sources during planning; put implementation experiments in the plan
   under execution authorization. Do not silently commit to an unverified capability.
-- For stages, give each a coherent deliverable and acceptance checks, identify
-  dependencies and cross-stage integration checks, and keep premature detail as
-  outline. Keep each stage one reviewable concern; split a stage expected to touch
-  more than about 25 files. Name a detailed stage's specialist reviewers (a
-  `Reviewers:` line of configured IDs) when only some specialists' remits apply.
+- Give each stage one deliverable for a focused implementation pass and
+  independent review, with acceptance checks, dependencies and cross-stage
+  integration checks. More than about 25 files signals a possible split.
+  Judge implementation and verification breadth even for changes in few files.
+  Each stage adds review rounds. Keep interdependent parts of one concern
+  together. Detail predictable work up front and outline only stages that need
+  earlier results to be detailed responsibly. Name a detailed stage's specialist
+  reviewers (a `Reviewers:` line of configured IDs) when only some specialists'
+  remits apply.
   When `build.specialists` in the startup `sf config --json` result is `auto`, name
   each detailed stage's build specialists instead: compare that stage with the
   candidates' `select_when` texts from `sf build-reviewers --project ROOT --json

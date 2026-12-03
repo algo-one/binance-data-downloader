@@ -7,6 +7,10 @@ After a fix the CLI opens a verification round when the team is unchanged: only
 blocker-owning roles, each with its findings, responses and `task.delta` (the
 general reviewer alone when none remain). Never add reviewers to it.
 
+Read the open blockers with `sf findings --open --json` and a finding's evidence
+and latest response with `sf findings --finding ID --json` (repeat `--finding`
+for several); keep the complete list for reporting points.
+
 Before the fixer, group blockers reporting the same defect at the same location:
 record `disposition` kind `duplicate` with `of` naming the primary, attributed to
 the duplicate's role. Status then lists only primaries; one response answers the

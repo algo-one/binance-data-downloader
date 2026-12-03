@@ -17,11 +17,15 @@ with exit 2; `sf init` ignores it. No command changes harness settings to set it
 
 `sf help` lists the commands by group: setup and inspection commands with a one-line
 summary, workflow commands by name (`sf help --all` adds their summaries). `sf help
-<command>` (also `sf <command> help|--help|-h`) prints one command's summary, usage and
-output mode. When a command reads input fields, help includes a minimal JSON
-example (`data.example` in JSON help). In JSON, each `summaries` entry carries `name`,
-`summary` and `group` (`setup`, `inspect` or `workflow`), and command help carries
-`group`. `sf version` and `sf help` do not initialize a workflow. `sf version` reports
+<command>` (also `sf <command> help|--help|-h`) prints one command's summary, usage,
+output mode and where this reference specifies it: a heading and, for a numbered
+concrete operation, its item. When a command reads input fields, help includes a
+minimal JSON example, labeled examples of other common inputs (such as answering a
+recorded decision or an owner-agreed team change) and the accepted top-level fields.
+In JSON, each `summaries` entry carries `name`, `summary` and `group` (`setup`,
+`inspect` or `workflow`); command help carries `group`, `section`, `item` (numbered
+operations only) and, for input commands, `example`, `fields` and `variants` (each
+with `use` and `input`). `sf version` and `sf help` do not initialize a workflow. `sf version` reports
 `version`, `cli_compat` (the `--compat` level mutations require), `record_schema` and
 `skills_fingerprint` (a SHA-256 over the assembled files with each file keyed by
 harness, area and path).
@@ -172,7 +176,7 @@ since a missing file is recreated.
 
 ## Drift checks
 
-When `sf.lock` exists, workflow mutations compare its version and fingerprint with the executable and verify the installed file hashes and modes. A mismatch refuses with exit 6, names both versions and any changed files, and suggests restoring files, `sf init --upgrade` when an upgrade is available, or installing the locked version. `sf init` handles its own upgrade rules; `version` and `help` remain available. `status`, `gate`, `handoff`, `findings` and `config` continue to run and include `skills: current|drift` and `skills_detail` when a lock exists (as text, `status` and `config` show a `Skills` line and `handoff` and `findings` report drift on stderr). Without a lock their output is unchanged.
+When `sf.lock` exists, workflow mutations compare its version and fingerprint with the executable and verify the installed file hashes and modes. A mismatch refuses with exit 6, names both versions and any changed files, and suggests restoring files, `sf init --upgrade` when an upgrade is available, or installing the locked version. `sf init` handles its own upgrade rules; `version` and `help` remain available. `status`, `gate`, `handoff`, `findings` and `config` continue to run and include `skills: current|drift` when a lock exists, plus `skills_detail` only on `drift` (as text, `status` and `config` show a `Skills` line and `handoff` and `findings` report drift on stderr). Without a lock their output is unchanged.
 
 `sf version --project DIR` reports `skills: current|drift|absent`, `lock_version`, `harnesses`, `installed_skills` and `differing_files` alongside the executable version. Plain `sf version` retains its original fields.
 
@@ -200,7 +204,9 @@ or automatic search of configuration files is introduced.
 
 `sf config --project ROOT [--work ID] [--config FILE] [--backend ID]` returns the absolute loaded
 `file`, omitted only for absent optional sf.toml, and `selection` for explicit
-selection. Writer/reviewer previews and handoff JSON include `configuration` too.
+selection. Other inspection commands do not repeat the configuration: the
+writer, reviewer, guidance and execution previews, `handoff` and `findings`
+return only the fields their decisions need (see each command).
 Skills accept `--config FILE` **before** their command (or standalone review scope)
 and report `Loaded configuration: /absolute/path.toml` after successful validation,
 before task work. They explicitly report built-in defaults and the absent absolute
@@ -254,8 +260,7 @@ optional per-scope `general` and build writer prompt settings, optional
 `workers`, keyed by configuration table path. See [Execution settings](#execution-settings).
 Configuration inspection validates syntax and types, including optional
 `plan.guidance` entries. It leaves prompt and guide files unread. Workflow
-status and successful record-mutation output include the same object under
-`data.configuration`. The configuration schema (`contracts/config-v1.schema.json` in the source repository)
+status includes the same object under `data.configuration` with `--full`. The configuration schema (`contracts/config-v1.schema.json` in the source repository)
 documents the file format.
 
 ### Plan-writing guidance
@@ -451,9 +456,9 @@ with this problem stops its group before launch.
 per-harness entries are checked against its syntax. An unregistered ID refuses
 (exit 2) with the registered list, and a blank or repeated value refuses. Every
 other command refuses the option. It is not a saved configuration selection:
-work state and the checkout binding keep only the configuration file, and status,
-handoff and later commands without the option report and resolve
-`execution.backend`. The backend frozen in a group's profile (with source
+work state and the checkout binding keep only the configuration file, and later
+commands without the option resolve `execution.backend` from it; `sf config`,
+`execution-preview` and `status --full` (in `data.configuration`) report it. The backend frozen in a group's profile (with source
 `--backend`) and in each of its attempts is execution evidence; already-prepared
 groups start, observe and recover under that frozen backend whatever a later
 command selects.
@@ -482,7 +487,8 @@ of `--skill`: each scope's general reviewer, the specialists selected as in
 In auto mode a scope lists its required and named specialists and every
 candidate, since the coordinator may choose any of them.
 Reviewer flags need `--skill`; `--skill` and `--check-runtime` on another command
-refuse. JSON `data` holds `project`, `records`, `configuration`, `backend`
+refuse. JSON `data` holds `project`, `records`, `config_file` (the loaded
+configuration file; absent with built-in defaults), `backend`
 (`value`, `source`, `descriptor` with `id`, `mode`, `harnesses`, `cross_harness`,
 `effort_requires_model`, `uncertain_start`, `contract_version`, and `registered`), `current_harness`, `environment`,
 `workers`, `profile_hash` and `runtime`. Each worker has `role`, `scope`, optional
@@ -742,16 +748,55 @@ set the intended new location and explicitly switch the inactive binding. No dat
 is moved by this sequence. Plan-reviewer selection is configured as described
 above; worker targets are [execution settings](#execution-settings).
 
+## Status and gate
+
 `status` and `gate --operation implement|fix|review|complete|resume` only read.
 Git inspection runs with `--no-optional-locks`, so it never rewrites the index.
+Both print the compact view by default and the full view with `--full`
+(`sf status --project ROOT --work ID [--full]`); `--full` applies to no other
+command. The views are projections of the same records; neither changes them.
 Status also includes `guard`: `active`, the public `id` (not the private token),
 `operation`, `scope` and an unfinished `takeover` marker. A guard read error is
 reported in `guard.error`; it must not be interpreted as inactive ownership.
-`kept_results` lists the results kept through recovery (scope, round,
-assignment, attempt, state, harness, profile).
-Status includes the full work, current context identity, missing reports,
-outstanding originals, accepted risks, a `state`, a descriptive `next` action and
-its `reason`. States are `ready-for-review` (no complete review of the current
+Both views include the current context identity, missing reports, outstanding
+originals, accepted risks, a `state`, a descriptive `next` action and its
+`reason`.
+
+The compact view (`data` of `status --json` and `gate --json`) holds:
+
+- the [mutation output](#mutation-output) fields `revision`, `state`, `next`,
+  `reason`, `guard`, `scope`, `outstanding` and `missing_reports`;
+- `context`, `mode`, `inputs`, `team`, `accepted_risks`, and when present
+  `stages` (the ordered stages), `dispute_verifiers`, `integration` and
+  `export_path`;
+- `assignments`: pending assignments as `id`, `role` and `round`;
+- `plan_review` (when a plan exists): the review `status` and, for requested
+  review, `review_state`, `review_next`, `review_reason`, `outstanding`,
+  `remaining_rounds`, `current_pass`, `completed_rounds`, `budget`,
+  `missing_reports`, `team`, any `reassessments`, the full inspected
+  `snapshot`, the saved `reviewers` selection when one exists, and the open
+  round's `assignments` and any `reassessing` assignment as `id`, `role` and
+  `round`;
+- `execution`: the attempt summaries of the current build and plan-review
+  rounds, every attempt prepared under the active guard and every non-terminal
+  attempt, each with the public `guard` ID it was prepared under;
+- `work`: `completed_rounds` and `budget` of the active scope, the saved build
+  `reviewers` selection when one exists, `plan` with `path` and `identity`, and
+  `plan_review` with `snapshot` and any saved `reviewers`.
+
+The full view keeps the summary, `context`, `mode`, `inputs`, `team`,
+`accepted_risks`, `dispute_verifiers`, `integration` and `export_path` fields
+and differs elsewhere: `work` is the whole work record (revision, stages,
+rounds, closed scopes, history and attempts); `execution` lists every attempt
+summary, without `guard`; `assignments` and the `plan_review` open-round and
+`reassessing` assignments are full frozen assignments; `plan_review` has no
+`snapshot` or `reviewers` (see `work.plan_review`); and there is no top-level
+`revision` or `stages`. It adds `configuration`, `scope_base`, `round_profiles`
+and `kept_results`, the results kept through recovery (scope, round, assignment,
+attempt, state, harness, profile). Use `--full` for recovery inspection and
+audit; routine decisions read the compact view.
+
+States are `ready-for-review` (no complete review of the current
 snapshot, context or recorded responses, and a new round could verify every
 outstanding original: each has a response on the current snapshot, and for
 implementation work no required check failed on the current content; next
@@ -822,10 +867,13 @@ For requested plan review, `plan_review` adds `review_state`, `review_next`,
 | `review-export` | `export_path` for the exported Markdown. |
 | `recover` | `recovery` with the recovery outcomes. If no work record exists, only `revision: 0` and `recovery` are returned. |
 
-Use `sf status --json` for the full work record, configuration, exact check
-context and frozen assignments. Status, handoff, findings and gate retain their
-inspection output. Execution commands still return `data.execution` with their
-own revision, and guard commands retain their ownership output.
+Use `sf status --full --json` for the full work record, configuration and
+frozen assignments; compact `status` carries the check `context`. Status, handoff,
+findings and gate retain their inspection output. Execution commands still return `data.execution` with their
+own revision. `guard-acquire`, `guard-resume`, `guard-release` and
+`guard-switch` return only the public ownership fields `id`, `operation`,
+`scope`, `work` and `records` (empty `id`, `operation` and `scope` after a
+release or switch); never the token, session or binding history.
 
 ## Build skill plan-file input
 
@@ -1006,7 +1054,8 @@ their existing arguments and stopping boundaries. See the
    snapshot's whole-feature coverage; later rounds are ordinary verification rounds.
    Completion needs the current complete round plus the chain of complete rounds
    its `from` reaches (through verification and integration rounds), ending at a
-   full round. Plan review and standalone review always use full rounds.
+   full round. Plan review uses its own focused rounds (see [Plan review, stages
+   and handoff](#plan-review-stages-and-handoff)); standalone review always uses full rounds.
    Each assignment carries the frozen protocol, selected prompt, task and exact
    snapshot, and names a `result_path`,
    `<records-root>/<work>/inputs/<scope>-<assignment>.json`; the CLI creates the
@@ -1201,7 +1250,7 @@ their existing arguments and stopping boundaries. See the
     the `plan-reassess` checks: the carry records `kept`, and the attempt's result
     is accepted. This runs during `recover` and later through `plan-reassess`
     under a record guard. Writer results are never kept. A kept result or carry
-    counts like any other; status (`kept_results`), the plan handoff, `sf
+    counts like any other; status `--full` (`kept_results`), the plan handoff, `sf
     findings` and the review export mark it as kept through recovery and name the
     attempt and its harness.
 
@@ -1265,7 +1314,8 @@ most one `action` from the closed union in the
 or `settled` (`state`, `release`, optional `reason` for an unavailable second opinion). No command launches anything on its own initiative or infers a stop from silence.
 External observation may replay an exact accepted runtime request, as described
 below; it never creates a replacement worker. Status shows the work's
-attempts under `execution` without backend handle data. For each prepared attempt
+attempts under `execution` without backend handle data (compact status lists only
+the current-round, active-guard and non-terminal attempts). For each prepared attempt
 on a current assignment, status and `execution-prepare`'s `attempts` list return
 the same `launch_header` for its `group` and its own `launch_announcement` block.
 Both are multi-line. The header's first line names the workflow scope (including
@@ -1280,7 +1330,7 @@ immediately before starting the group, including on resume or replacement.
 After start, report only runtime-reported mismatches and refusals, one line
 each. The attempt summary includes `effective`
 only when reported, and `launch_refused: true` when failure was recorded with
-no launch effects. The `work` view (in `status` and `gate`; mutations return compact output) omits each attempt's recorded
+no launch effects. The `work` view (in `status --full` and `gate --full`; mutations return compact output) omits each attempt's recorded
 `handle`, keeping only the portable `summary`; handoff lists pending and
 abandoned attempts and never transfers a runtime handle.
 
@@ -1457,14 +1507,39 @@ origin/ID pairs refuse. Selection never mutates review history or blocker gates.
 A writer result accounts for every selected advisory exactly once, with no
 unassigned entries; equal IDs from different origins remain distinct.
 
+#### Writer plan reading
+
+The writer verifies the exact plan and every frozen binding path and version
+before editing. In a staged assignment, the writer matches the supplied stage
+to the exact plan. If the active stage, shared sections and applicable
+requirements can be located reliably, the writer reads those ranges and
+follows dependencies, sequencing, constraints and findings into other
+sections as needed. This applies to `assignment.plan.path` even when it also
+appears in `assignment.plan.sources`. Read every separate binding document in
+full, including the original of an adopted plan at a separate binding path.
+
+Without an active stage, or when boundaries or requirement scope are unclear
+or findings or dependencies require it, the writer reads the entire exact
+plan. The writer consults applicable owner decisions and approval entries
+before editing, and blocks on missing or mismatched inputs or unresolved
+authority. Plans use free-form Markdown. The CLI does not infer stage
+records from headings. Reviewers retain access to the complete plan and
+final review covers the whole feature.
+
+#### Worker checks and result validation
+
 Writer `checks` and reviewer `task.checks` contain the latest saved record per
-command matching the examined tree and context, including failures/skips so a
-newer failure cannot be hidden by an old pass. Dirty writer inputs carry no
-committed-tree checks. Reviewers independently assess code, coverage and evidence;
-a new reviewer does not require repeating a passing check. Additional/repeated
-checks need a concrete concern, gap or insufficient evidence. After edits run
-affected required checks; reuse never carries evidence across changed trees or
-contexts. These instructions do not change required-team review or freshness gates.
+command matching the examined tree and context, including failures and skips.
+A newer failure supersedes an older pass. Dirty writer inputs carry no
+committed-tree checks. Writers use the narrowest affected automated check while
+iterating, then run every required check on the final tree and context unless
+passing evidence matches identical content and context. Rerun checks affected
+by later edits. Reviewers independently assess code, coverage
+and evidence in their remit, including the whole feature for final review.
+Additional or repeated checks need a concrete concern, gap or insufficient
+evidence. Workers show failures and summaries while preserving actual exit status
+and the diagnostics needed to understand a failure. Writer evidence includes the
+decisive output and reports failed and skipped checks as such.
 
 `sf reviewer-result-check --project ROOT --work ID --attempt ATTEMPT [--json]`
 reads the JSON review attempt's frozen `result_path` and returns `valid`,
@@ -1670,7 +1745,7 @@ implementation authority.
 prompt before it publishes anything; a failure records no round, assignment or
 artifact. Both review types reject the obsolete `roles` input. The compact
 response lists pending assignments in `data.assignments`. Each frozen assignment
-(shown under `data.plan_review.assignments` in full status) separates the mandatory protocol
+(shown under `data.plan_review.assignments` in `status --full`) separates the mandatory protocol
 (`role.protocol`), the selected assessment prompt (`role.instructions`), the origin
 and `role.source_dir` for relative links, and the task context (`task`: plan path
 and identity, binding sources). The protocol and bundled defaults are written from
@@ -1733,7 +1808,7 @@ no unresolved blockers, and a complete round whose frozen
 selection still equals the repository's current selection and whose inspected code
 changed. It returns a delta assignment summary (`R<n>-D<k>`) as
 `data.reassessing`. The frozen assignment, under `data.plan_review.reassessing`
-in full status, includes the protocol, selected general prompt and the task with the `from` and `to` snapshots and references to earlier verified
+in `status --full`, includes the protocol, selected general prompt and the task with the `from` and `to` snapshots and references to earlier verified
 findings in `delta.verified`, the source directory and a `result_path`. Each
 reference carries `finding` (`id`, `location`, `problem`), `role`, `assignment`,
 `response` (`blob`, `path`) and `verification` (`outcome`, `evidence`). When a
@@ -1763,8 +1838,12 @@ impact on the supplied verification evidence; it does not replace the responsibl
 roles' verification. Status offers reassessment only when the same mechanical
 eligibility check succeeds.
 A revision of the Markdown can use a focused round when the latest complete
-round has full-team coverage and the same binding inputs, plan path, recorded
-stages, inspected snapshot and frozen reviewer selection. The CLI assigns the
+round has full-team coverage and the same binding inputs, plan path, inspected
+snapshot, frozen reviewer selection and outline-only stages. Other stage changes
+(a split, merge, addition, reorder or new goal) may differ: reviewers see stages
+only through the Markdown, so the general reviewer judges them from the Markdown
+difference. Detailing an outline stage, or a stage change with unchanged
+Markdown, gets a full round. The CLI assigns the
 general reviewer and the responsible roles for unresolved blockers. Their
 `task.plan_delta.previous_plan` points to the previous reviewed Markdown in the
 artifact store. The general assignment also receives `task.plan_delta.verified`
@@ -1777,7 +1856,7 @@ plan, or `full` requires a full-team review. The latter preserves findings and
 verifications recorded for the revised plan and consumes no review-round budget.
 The general reviewer requests `full` when a shared requirement or assumption
 changed, earlier coverage may be affected, or the diff's impact is uncertain.
-Changed binding inputs, recorded stages, code or reviewer selection require a
+Changed binding inputs, code, outline-only stages or reviewer selection require a
 full round. A focused pass still applies to the exact revised identity and
 requires all original blockers to be resolved.
 
@@ -1794,7 +1873,7 @@ A missing or stale response refuses with the affected finding IDs; refresh it
 before dispatch. After a code change or commit, use `plan-snapshot` under a
 `record` guard, then `plan-response` under `plan-fix` ownership before opening the
 round. Copy the complete snapshot from the mutation's `data.plan_review.snapshot`
-or full status's `data.work.plan_review.snapshot`, including any `dirty` and
+or status's `data.work.plan_review.snapshot`, including any `dirty` and
 `policy` fingerprints.
 These checks retain findings, reports and completed-round budget on refusal.
 
@@ -1820,8 +1899,11 @@ detailing; `plan-extension` needs owner provenance.
     passes; revising the active stage's `reviewers` discards an auto-mode scope's
     saved team, so its next round forms the revised team as a team change), with
     detail `outline` or `detailed`. Scopes are `stage-01`, `stage-02`, ... and `final`.
-    Owner provenance for staged work has scope `staged`. The stage list is part of the
-    plan identity. An outline stage cannot be implemented, fixed or advanced into.
+    Size each stage for one focused implementation pass and independent review.
+    Use a flat ordered list and detail predictable stages up front. Outline stages
+    whose detail depends on earlier results. Owner provenance for staged work has
+    scope `staged`. The stage list is part of the plan identity. An outline stage
+    cannot be implemented, fixed or advanced into.
     After execution begins the stage count, order, names and goals are frozen and a
     detailed stage cannot return to outline.
 16. `advance`, under a `record` guard, closes the passed active scope into `closed`
@@ -1839,7 +1921,12 @@ detailing; `plan-extension` needs owner provenance.
     revision iterates. A round opened after the pass reviews the revised plan and must
     pass the ordinary completion gate, so its blockers are never dropped by `advance`.
 18. `handoff` (read-only) returns `markdown` and `plan_review` with `--json`, and prints
-    the Markdown alone as text: exact plan and binding
+    the Markdown alone as text. `plan_review` (null without a plan) holds the review
+    `status` and, for requested review, `review_state`, `review_next`,
+    `review_reason`, `outstanding`, `remaining_rounds`, `current_pass`,
+    `completed_rounds`, `budget`, `missing_reports`, `team`, any `reassessments`,
+    and the open round's `assignments` and any `reassessing` assignment as `id`,
+    `role` and `round` only. The Markdown holds exact plan and binding
     fingerprints, stage detail, owner provenance, review status, outstanding
     blockers with attribution and responses, structured plan advisories, missing reports, accepted risks and the
     remaining budget. Each accepted risk shows its scope, the original finding's role,
@@ -1861,10 +1948,26 @@ detailing; `plan-extension` needs owner provenance.
     Its Execution section lists each plan-review and build stage round's groups
     (`Round execution profiles`): group, profile ID, backend, harness and each
     assignment's requested model and effort, marking a round with more than one
-    harness `mixed harness`. Status carries the same view as `round_profiles`.
-19. `findings` (read-only; no guard, compat or writes) lists every review finding of the
-    work and prints its Markdown alone as text; `--json` returns `configuration`,
-    `markdown`, `sections` and `advice`. `advice` lists the latest accepted writer
+    harness `mixed harness`. `status --full` carries the same view as `round_profiles`.
+19. `findings [--open | --finding ID|SCOPE/ID ...]` (read-only; no guard, compat or writes)
+    lists every review finding of the work and prints its Markdown alone as text;
+    `--json` returns `markdown`, `sections` and `advice`. The default stays the
+    complete list. `--open` keeps only the live sections and, in them, blocking
+    findings whose status is not `withdrawn`, `risk accepted`, `verified` or
+    `verified; carried by the next verification round`, plus reviewers with a
+    missing or unfinished report; each kept finding has the same fields as in the
+    complete list, and `advice` is empty. `--finding ID` (repeatable) keeps exactly
+    those findings in the live sections, and `--finding SCOPE/ID` (for example
+    `stage-01/R1-A1-F1`, with `plan-review`, `single`, a stage, `final` or
+    `review` as the section's `scope`) keeps that finding in exactly that
+    section, live or history. Finding IDs restart in every scope, so an
+    unqualified ID never reaches history. Each kept finding gains `consequence`
+    and `evidence`, the Markdown prints the full latest response, and `advice`
+    is limited to the dispositions of the kept findings by origin and ID. Both selections omit section `profiles` and
+    `kept`, and the Markdown names the selection. A selector that matches no finding
+    (including an unqualified ID found only in history) refuses with exit 2 and
+    names it, as does a malformed selector; `--open` with `--finding`, or either on another command, refuses
+    with exit 2. `advice` lists the latest accepted writer
     disposition per origin/ID with its reason, assignment, attempt and immutable
     result `blob`; earlier dispositions remain in those saved result blobs. A
     later explicit assignment may reconsider a deferred/declined advisory. Missing
@@ -1909,12 +2012,13 @@ detailing; `plan-extension` needs owner provenance.
     findings `pre-existing` and appends a pre-existing blocker's requirement. JSON findings carry `id`,
     `blocking`, `location`, `problem`, `duplicate_of`, `decision`, `pre_existing`,
     `requirement`, `round`,
-    `assignment`, `role_kind`, `retired`, `interrupted`, `status`, `note`, `summary` and
-    the full `response` (text, snapshot and blob); reviewers carry `role`, `kind`,
+    `assignment`, `role_kind`, `retired`, `interrupted`, `status`, `note`, `summary`,
+    the full `response` (text, snapshot and blob) and, with `--finding`,
+    `consequence` and `evidence`; reviewers carry `role`, `kind`,
     `reported`, `missing_round`, `unfinished` and `unfinished_round`. Statuses are
     descriptive; the gates stay authoritative and the list grants no pass.
     Each section with execution records carries `profiles`, the round groups of
-    its scope as in status `round_profiles`, and the Markdown prints one
+    its scope as in `status --full` `round_profiles`, and the Markdown prints one
     `Execution:` line per round, marking a `mixed harness` round.
 20. `reviewer-stats --project ROOT [--config FILE]` (read-only; no guard, compat,
     `--work` or writes) reads every work under the records root and counts reviewer

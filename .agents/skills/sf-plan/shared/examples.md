@@ -256,6 +256,15 @@ For the complete finding history grouped by reviewer, run:
 sf findings --project /home/dev/search --work search
 ```
 
+For only the open blockers, or one current finding with its evidence and full
+response, or (with its scope) a finding of an earlier scope:
+
+```text
+sf findings --project /home/dev/search --work search --open
+sf findings --project /home/dev/search --work search --finding R1-A1-F1
+sf findings --project /home/dev/search --work search --finding plan-review/R1-A1-F1
+```
+
 ## Continue or run after an adoption review
 
 If adoption's first review found blockers, choose one step:
@@ -328,14 +337,34 @@ Any later plan or binding-source change needs a new `$sf-build run`; ordinary co
 changes do not. See the implementation skill's own examples for execution
 boundaries.
 
+## Split work into reviewable stages
+
+```text
+$sf-plan create docs/features/import.md --name import
+Plan single-file import and batch import as two detailed stages.
+```
+
+1. **Single-file import.** Provide a command that validates and saves one file.
+   Check that valid input creates a record and invalid input leaves storage
+   intact.
+2. **Batch import.** Apply the single-file operation to an ordered list and give
+   a result for each file. Check processing order and how a mixed batch reports
+   successes and failures.
+
+The batch stage depends on the single-file behavior. Each stage has a usable
+deliverable and its own review and checks. Validation and storage belong
+together in the first stage because its acceptance criteria cover the complete
+single-file operation. Both stages can be detailed up front because the
+single-file contract and batch error behavior are already agreed.
+
 ## Progressive detail for staged work
 
 Start with a brief describing the whole feature:
 
 ```text
 $sf-plan create docs/features/import.md --name import
-Plan the whole feature. Use ordered stages only where useful; keep premature
-later stages explicitly outlined.
+Plan the whole feature. Outline the later import stage if its design depends on
+measurements from the first stage.
 ```
 
 Each stage stays one reviewable concern, and a stage needing only some

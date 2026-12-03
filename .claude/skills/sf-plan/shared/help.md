@@ -66,6 +66,8 @@ Notes:
   - When review or revision stops, the reply summarizes the outcome, open
     blockers and decisions. For the complete list by reviewer, run
     sf findings --project ROOT --work ID
+    Add --open for open blockers only, or --finding ID for one current
+    finding's evidence and full response (SCOPE/ID for an earlier scope).
   - A new conversation or an answer alone does not resume work.
 
 The skill batches completion receipts and publishes ready plan reports together.
@@ -112,10 +114,11 @@ returns its path and identity, then the required team reviews it and it is
 revised until a review passes, a decision needs you, or the round budget
 runs out. Does not implement.
 
-Large work is split into ordered stages, each one reviewable concern (a stage
-expected to touch more than about 25 files is split). A stage may name its
-build reviewers with a Reviewers: line; sf-build then reviews that stage with
-the general reviewer plus those specialists. When the build configuration sets
+Use a flat ordered list for work that needs multiple stages. Each stage is
+one concern sized for a focused implementation pass and independent review.
+Detail predictable stages up front. Use outline when earlier results are needed.
+A stage may name build reviewers with a Reviewers: line. sf-build uses the
+general reviewer plus those specialists. When the build configuration sets
 specialists = "auto", every detailed stage names them, with a reason each.
 
 When sf.toml names an approvals file under [approvals], the plan gets a

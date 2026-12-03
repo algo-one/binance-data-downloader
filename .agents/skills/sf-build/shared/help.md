@@ -61,16 +61,23 @@ Notes:
     for the build. See help run.
   - An implementer writes code; a fixer handles review findings. The
     coordinator dispatches workers and manages records and commits.
+  - For staged work, writers can focus plan reading on the active stage
+    and its requirements when their scope is clear. Otherwise they read
+    the whole plan. Every separate binding document gets a full read.
   - Optional build.implementer.prompt and build.fixer.prompt in sf.toml
     replace bundled task guidance; shared workflow rules remain binding.
   - Reports summarize blockers, decisions and changed/relevant advice,
     with links to full findings by reviewer. The final report, and a stop
     on an open blocker or decision, first list every finding by reviewer.
-    Writers get relevant advice.
+    Ask for open blockers only, or for one finding by ID with its evidence
+    and full response. Writers get relevant advice.
   - A defect in code that predates the build is tagged pre-existing and
     is advice, unless the reviewer names the plan requirement it breaks.
-  - Reviewers inspect existing test evidence and repeat checks for a
-    concrete concern or gap, rather than for every reviewer.
+  - Writers use focused checks while editing and run all required checks on
+    final content unless matching passing evidence is available. Results keep
+    decisive output.
+  - Reviewers reuse matching evidence and run targeted checks for a
+    concrete concern or gap.
   - Writers validate their result file before finishing; a rejected
     result names the field to correct.
   - The first review of a stage or final review uses the full team. After

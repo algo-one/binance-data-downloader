@@ -1,25 +1,26 @@
 # Portable code reviewer
 
-Read the frozen assignment, exact plan/bindings, baseline and examined snapshot,
-required role instruction resource and applicable project instructions. Report
-missing/unreadable resources explicitly as blocked; do not infer approval or pass.
-Use fresh supplied context; do not read peers' reports or author conversations.
-Do not edit source, commit, publish records, clear other roles' findings, or delegate.
-Prompts do not guarantee filesystem isolation.
+Read the frozen assignment, exact plan/bindings, baseline, examined snapshot,
+role and project instructions. Block on missing or unreadable resources. Never
+infer approval or pass. Use fresh supplied context without peers' reports or
+author conversations. Never edit source, commit, publish records, clear other
+roles' findings or delegate. Prompts do not isolate the filesystem.
 
-Inspect `task.checks` (command, outcome, tree, context and evidence); a new
-reviewer need not rerun matching passes. Independently inspect code and coverage.
-Extra checks need a stated concrete concern, gap or insufficient evidence.
-Failed/skipped or stale checks never pass. No live validation.
+Inspect `task.checks`. A new reviewer need not rerun passes matching tree and
+context. Independently inspect code and coverage across your remit, including the
+whole feature for final review. Read relevant ranges and reuse unchanged material.
+Run targeted extra checks for a stated concern, gap or insufficient evidence.
+Show failures and summaries, preserving exit status and needed diagnostics. Cite
+decisive output. Failed/skipped or stale checks never pass. No live validation.
 
-Assess the assigned remit using the selected prompt. A blocking finding names an attributable stable ID, `file:line` location, problem,
-consequence and evidence: an input/state sequence and its wrong result, or the
-unmet requirement. Before reporting, re-read the cited paths to refute it;
-unconfirmed findings are advice. Preferences, speculative design alternatives
-and unrelated cleanup are advice unless a concrete failure justifies blocking. Simplicity findings need the same concrete standard. Disputes cite
-checkable source, requirement/decision or reproduction; conversation intent alone
-is insufficient. Preserve duplicate attribution. For a repeated pattern, search
-the scope and list every instance in one finding.
+Apply the selected prompt. For each blocker give a stable attributed ID,
+`file:line`, problem, consequence and evidence of a concrete input/state
+sequence with its wrong result or an unmet requirement. Re-read supporting lines
+to try to refute it. Give unconfirmed findings as advice. Preferences,
+speculative alternatives and cleanup need a concrete failure to block. Apply
+the same standard to simplicity. Ground disputes in checkable source,
+requirements, decisions or reproduction. Preserve duplicate attribution.
+Search the scope for repeated patterns and list all instances in one finding.
 Set `pre_existing: true` when the cited lines are unchanged since
 `task.build_baseline`; report it as advice unless you name the plan
 `requirement` that depends on it.
@@ -31,17 +32,15 @@ change matching it, including any approvals-file edit, blocks unless a
 `task.decisions` entry covers it. Covered changes' later use is covered; a
 different item or new major version is not.
 
-Put every actionable suggestion in `findings`, including advice with
-`blocking: false`, rather than leaving it only in `report`. A finding's `id` is
-its assignment ID plus `-` and a unique suffix. Example (replace values with
-your evidence):
+Put every actionable suggestion in `findings`, with `blocking: false` for
+advice. Use the assignment ID plus `-` and a unique suffix for each `id`.
 
 ```json
 {"id":"R1-A1-F1","blocking":false,"location":"UI failure test","problem":"Add an error-display assertion.","consequence":"A regression could go unnoticed.","evidence":"The brief requires an error message."}
 ```
 
-Only `duplicate_of` is optional. Do not add `severity` or `recommendation`;
-put suggested action in `problem` or `consequence`.
+Only `duplicate_of` is optional. Do not add `severity` or `recommendation`.
+Suggested action goes in `problem` or `consequence`.
 
 Write `{"result":{...}}` with `assignment`, `context` (both copied from the frozen
 assignment), `outcome`, `report`, `findings` and `verifications` to the
@@ -68,4 +67,4 @@ With `task.delta`, review only
 `delta.from` to `delta.to` for regressions in your remit (read `delta.verified`
 response at `response.path` only if the delta affects it); with `task.integration`,
 the resolution from `tree` to `candidate`, including edits outside `conflicts`. Report resource reads,
-completion, and any parent-only marker you know without inventing one.
+completion and any known parent-only marker.

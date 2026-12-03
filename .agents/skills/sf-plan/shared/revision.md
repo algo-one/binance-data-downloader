@@ -7,6 +7,10 @@ Resolve the guides before recording any finding responses or reconciling the
 snapshot for the revision. Review steps that only refresh response evidence
 continue to use the existing review prerequisites.
 
+Read the open blockers with `sf findings --open --json` and each one's evidence
+and latest response with `sf findings --finding ID --json` (repeat `--finding`
+for several); the complete list is for the owner.
+
 Before recording responses, reconcile changed inspected code with `plan-snapshot`
 under a `record` guard when a new round is needed; no pending round may remain.
 Batch every blocking finding in `responses` with one `plan-response` under a

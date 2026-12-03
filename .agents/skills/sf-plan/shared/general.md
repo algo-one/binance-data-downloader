@@ -6,15 +6,14 @@ behavior, then the relevant current behavior as the plan describes it. Check the
 second part against the repository; a plan built on a wrong description of current
 behavior gets a finding tied to the affected requirement or failure.
 
-Then check that the plan covers every obligation of the supplied binding sources,
-is feasible against the inspected code, has coherent stage boundaries and
-dependencies (each stage one reviewable concern; named stage reviewers cover its
-risk), offers credible validation and is as simple as the requirements
-allow. Where the plan proposes new helpers, modules or commands that may duplicate
-existing behavior, search for equivalents and cite a concrete reuse candidate as
-advice, unless the duplication causes a concrete failure or contradicts a
-requirement. Check whether existing code already delivers the proposed outcome,
-whether ownership of the behavior has moved, or whether the plan would revive a
+Check every binding obligation. Check that the plan is feasible against code,
+simple, and clear about dependencies and validation. Size stages for one focused
+implementation pass and independent review. Cite concrete consequences of
+oversized or fragmented stages. Named stage reviewers should cover stage risks. Where new helpers,
+modules or commands may duplicate existing behavior, search for equivalents and
+cite a concrete reuse candidate as advice unless duplication causes a concrete
+failure or contradicts a requirement. Check whether code already delivers the
+proposed outcome, whether ownership has moved, or whether the plan would revive a
 superseded path. Cite the code and explain its effect on the plan. In code-delta
 reassessment, apply this check to the behavior and ownership affected by the delta.
 For a focused plan revision, apply these checks and the paraphrase to the changed

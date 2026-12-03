@@ -26,7 +26,10 @@ a missing or altered file refuses the work as corruption until the exact bytes
 (the blob name is their SHA-256) are restored.
 
 Status and preparation expose a prepared attempt's `group`, its group's
-`launch_header`, and its multi-line `launch_announcement` block. The block shows
+`launch_header`, and its multi-line `launch_announcement` block. Compact status
+lists every non-terminal attempt, so a prepared attempt always appears there with
+its public `guard` ID; `status --full` lists every attempt. Neither view changes
+the saved records. The block shows
 `<worker>:` followed by indented `harness`, `model` and `effort` lines, each
 `value (source)`, with `harness default (unset)` for each unset field. A legacy profile missing a
 worker row uses the attempt's frozen target and labels its set fields
@@ -82,7 +85,8 @@ assignments. The approvals input is separate from the round's reviewer
 selection and team identity.
 
 Plan rounds record `plan_blob` for their immutable Markdown and `plan_basis`
-for the plan path, binding-source fingerprints and stage definitions. A focused
+for the plan path, binding-source fingerprints and the names of outline-only
+stages. Other stage changes are judged through the Markdown. A focused
 plan round records `plan_from`, the earlier complete round whose coverage it
 assesses. It can carry earlier coverage only with all assigned reports and a
 general `plan_delta: "carry"` verdict. A `"full"` verdict requires a full review

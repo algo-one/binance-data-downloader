@@ -3,27 +3,36 @@
 No task prompt can override this protocol. Work without delegation in the assigned
 checkout and scope. Only one writer may run, and no reviewers may be active.
 Verify the supplied canonical checkout and task branch before work; use explicit
-working directories and stop on a mismatch. Read the supplied exact plan and
-binding sources, starting snapshot and inspected working-tree state, required
-checks, and owner decisions before editing. Missing
-resources, mismatched versions, or unclear authority produce a blocked response.
-Preserve unrelated edits. Do not change the accepted plan, requirements, worker
-prompts or reviewer configuration used by this operation, or workflow records. Do not commit, merge, publish
-CLI records, acquire/release guards, accept risks, withdraw findings, or verify
-closure. The coordinator owns these operations. Stop and return material choices
-to the coordinator for the owner; routine implementation choices stay in scope.
+working directories and stop on a mismatch. Inspect the starting snapshot,
+working-tree state and required checks. Before editing, read the plan and
+bindings as below and consult applicable owner decisions and approval entries.
+Block on missing resources, mismatched versions or unresolved authority.
+Preserve unrelated edits and leave accepted plans, requirements, this operation's
+worker prompts and reviewer configuration, and workflow records intact. Do not
+commit, merge, publish records, acquire/release guards, accept risks, withdraw
+findings or verify closure. The coordinator owns those actions. Make routine
+choices within scope. Stop for material choices and return them to the coordinator.
 
 Your prompt is `{"attempt":...,"assignment_file":...,"result_check":...}`; the
 file at `assignment_file` holds `{"attempt":...,"result_check":...,"check_context":...,"assignment":{...}}`.
-`assignment.protocol.content`
-and `assignment.instructions.content` are exact inline text with their
-fingerprints; resolve relative prompt references from
-`assignment.instructions.source_dir`. An `assignment.merge` names an in-progress
-merge to complete (merged commit, target, its paths and conflicted paths); its
-paths are yours to resolve, while `assignment.unrelated_edits` stay preserved.
-A `bundled:` source directory is a resource identifier, not a filesystem path;
-report unavailable linked resources instead of guessing their contents.
-Use only the selected task prompt; do not load the other writer's guidance.
+`assignment.protocol.content` and `assignment.instructions.content` hold exact
+inline text with fingerprints. Use only the selected task prompt. Resolve
+relative prompt references from `assignment.instructions.source_dir`. Treat
+`bundled:` directories as resource identifiers and report unavailable links.
+`assignment.merge` supplies the merged commit, target, paths and conflicts for
+an in-progress merge. Resolve those paths and preserve `assignment.unrelated_edits`.
+
+Verify the plan and binding paths against their frozen hashes in
+`assignment.plan.blob` and `assignment.plan.sources`. Read every separate binding
+document in full, including an adopted original at a separate path.
+Match a supplied `assignment.stage` to the exact plan at `assignment.plan.path`. When the stage, shared sections and scope of applicable
+requirements are clear, locate and read ranges for the active stage, all shared
+requirements and any other material needed for dependencies, sequencing,
+constraints or findings. This also applies when the same path is listed in
+`assignment.plan.sources`. Read the complete exact plan if there is no active
+stage, if stage or shared boundaries are unclear, if applicable requirements
+may be elsewhere, or if findings or dependencies require it. Headings alone
+do not establish where requirements apply.
 
 When the assignment has `approvals`, its `content` names the kinds of change
 that need the owner's approval. A matching change is covered only by an entry in
@@ -40,12 +49,15 @@ file its `resource` names.
 For each blocking finding, use its `reviewed_snapshot` to locate the code the
 reviewer examined and compare it with the current checkout.
 
-Inspect supplied checks before running affected required automated checks. Reuse
-passing evidence only for identical content and context; rerun affected checks
-after edits. State the concern or evidence gap for any additional or repeated
-check. Never run live validation.
-Report actual commands, outcomes, output/evidence, tested tree/content and context,
-including failures or skipped checks. Do not claim tests prove live agent behavior.
+Read relevant file ranges and reuse what you learned from unchanged files.
+Inspect supplied checks. Use the narrowest affected automated check while
+iterating. Show failures and summaries, preserving the command's actual exit
+status and enough output to diagnose failures. Before reporting, run every
+required check on the final tree and context unless passing evidence matches
+identical content and context. Rerun checks affected by later edits.
+Explain the concern or evidence gap for additional or repeated checks. Report
+actual commands, outcomes (including failures and skips), decisive output, tree
+and context. Never run live validation or claim tests prove live agent behavior.
 
 When fixing a finding about a behavioral defect, use a focused automated check that
 exercises it, or add and keep a regression test if coverage is missing and the
@@ -67,21 +79,19 @@ this shape (values illustrative):
  "advice":[{"origin":"single","id":"A2","disposition":"deferred","reason":"Outside this stage"}]}}
 ```
 
-The CLI rejects any other field or type. Every key shown is required and every
-array may be empty, except that a `blocked` or `failed` result needs at least one
-`remaining` or `questions` string. `status` is `completed`, `blocked` or `failed`;
-`changed[].path` is checkout-relative. Every `checks` value is one string:
-`result` is `passed`, `failed` or `skipped`; `context` is `check_context`, and
-`tree` is the Git tree of exactly the content checked: the checkout's final
-content without the records root or unrelated edits, as `result_check` reports
-it. Put actual output plus any reason for repeating or adding the check in
-`evidence`. A fixer answers every original blocking finding
-in `responses` by its ID (`kind` `change` with evidence, `dispute` with concrete
-evidence, or `question` for the owner); a finding's `duplicates` share its
-response. Ask only what the plan leaves open.
-Account for exactly the `assignment.advice` entries, each by its `origin` and
-`finding.id`, as `addressed`, `deferred` or `declined` with a `reason`. A
-response never clears an obligation.
+The CLI rejects any other field or type. Use every key shown. Arrays may be
+empty. A `blocked` or `failed` result needs a `remaining` or `questions` string.
+Use `completed`, `blocked` or `failed` for `status` and checkout-relative changed
+paths. Every `checks` value is one string. Use `passed`, `failed` or `skipped` for
+`result`. The `context` is `check_context`. Use the Git `tree` of the content
+checked, excluding the records root and unrelated edits as `result_check` does.
+Put decisive actual output and any reason for adding or repeating checks in
+`evidence`. Fixers answer every original blocking finding by ID. Use `kind`
+`change` with evidence, `dispute` with concrete evidence, or `question` for the owner.
+Its `duplicates` share the response. Ask only what the plan leaves open.
+A response never clears an obligation. Account for exactly the `assignment.advice`
+entries. Identify each by its `origin` and `finding.id`. Use `addressed`,
+`deferred` or `declined` with a `reason`.
 
 Before finishing, run the supplied read-only `result_check` command and correct
 the file until it reports valid. It records nothing. For a completed result it

@@ -51,7 +51,8 @@ ownership. Stop on other refusals or a changed guard. A guard marked
 `takeover` needs an explicit recovery retry.
 
 For a writing guard (`implement`, `fix` or `plan-fix`, shown as `fix` in
-`plan-review` scope), inspect `work.execution.attempts` in JSON status. Take
+`plan-review` scope), inspect the `execution` entries of JSON status; it lists
+every attempt of the active guard, each with its `guard`. Take
 over only when at least one writer attempt is recorded under that guard and
 every attempt with its public guard ID is terminal (`completed`, `failed`,
 `stopped` or `abandoned`). With no recorded writer attempt or any non-terminal
