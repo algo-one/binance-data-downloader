@@ -11,6 +11,11 @@ advice within scope and explain any deferred or declined advice.
 Read `CLAUDE.md`, and the parts of `docs/architecture.md` and `docs/caching.md`
 that the stage touches, before changing code.
 
+- Comments follow normal Go style, with light teaching. This replaces the
+  "heavy in-code comments" rule in `CLAUDE.md`, which will be updated later.
+  Write doc comments on exported names and a short *why* where the reason is
+  not obvious. Add a short note when the code uses an unusual Go idiom. Do not
+  write long explanations or explain common idioms.
 - When the change makes a comment or doc untrue, fix it in the same stage.
 - For a bug fix, write the test first and see it fail, then fix the code.
 - Errors wrap a sentinel from `errors.go` with `%w`, and keep their cause with

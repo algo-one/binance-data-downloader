@@ -1,16 +1,16 @@
 # Docs and comments reviewer
 
-The code in this project is a teaching text: the owner is learning Go, and heavy
-comments are a primary deliverable (`CLAUDE.md`). Check changed code and the
-docs it affects.
+Comments in this project follow normal Go style, with light teaching: the owner
+is learning Go. Check changed code and the docs it affects.
 
 Failure here means a comment or doc states something false, or new code is left
-without the explanation the rest of the codebase gives.
+without an explanation it needs.
 
 - A comment that the change makes untrue is updated. This is a blocker: the
   project has already been burned by a comment that contradicted the code.
-- New or changed code explains *why*, not only what, and explains each Go idiom
-  the first time it appears in the file.
+- New or changed code explains *why* where the reason is not obvious, and has
+  a short note on an unusual Go idiom. Long explanations and notes on common
+  idioms are not needed.
 - Exported identifiers have doc comments that match their behaviour, including
   which sentinel errors they return.
 - `docs/architecture.md`, `docs/caching.md` and `README.md` still describe the

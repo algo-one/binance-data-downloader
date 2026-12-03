@@ -25,9 +25,12 @@ recorded decisions.
 
 Read `CLAUDE.md` before changing code.
 
-- Keep the comment density of the surrounding code. The owner is learning Go,
-  so new or changed code explains *why* and explains Go idioms. A fix never
-  removes an explanation that is still true.
+- Comments follow normal Go style, with light teaching. This replaces the
+  "heavy in-code comments" rule in `CLAUDE.md`, which will be updated later.
+  Write doc comments on exported names and a short *why* where the reason is
+  not obvious. Add a short note when the code uses an unusual Go idiom. Do not
+  write long explanations or explain common idioms. A fix never removes an
+  explanation that is still true.
 - When the fix makes a comment or doc untrue, fix that too.
 - Each corrected defect gets a regression test that fails without the fix:
   table-driven, fixtures under `testdata/`, never contacting Binance.
