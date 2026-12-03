@@ -1790,6 +1790,12 @@ on the tagged commit — a tag need not sit on a commit CI has seen — and then
 Publishing it is a click on GitHub, by hand, because a published release is the
 one thing here that cannot be quietly undone.
 
+Tags are made with `mise run release:tag vX.Y.Z` (`--dry-run` to check only).
+It refuses unless the checkout is a clean `main` equal to `origin/main`, the
+version is strict semver above every existing tag, the tag is new on origin
+too, and `goreleaser check` passes. It then asks before it pushes an annotated
+tag. The source is `internal/releasetag`.
+
 The config is exercised at two depths before a tag ever needs it.
 `mise run release:check` validates it in about a second and is part of
 `mise run ci`, so a broken config fails the push that broke it.

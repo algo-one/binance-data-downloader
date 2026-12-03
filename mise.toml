@@ -123,6 +123,18 @@ description = "Validate .goreleaser.yaml without building anything"
 # a broken config is caught the day it breaks, not on release day.
 run = "goreleaser check"
 
+[tasks."release:tag"]
+description = "Check, create and push a release tag from a clean, published main"
+# Usage: mise run release:tag v0.1.3 [--dry-run] [--yes]
+#
+# mise appends the extra arguments to `run`. The program refuses unless main is
+# clean and equal to origin/main, the version is strict semver above every
+# existing tag, and `goreleaser check` passes. It asks before pushing unless
+# --yes is given. The checks and why each exists are in its package comment,
+# internal/releasetag/main.go. It runs no tests itself: the release workflow
+# runs `mise run ci` on the tagged commit before building anything.
+run = "go run ./internal/releasetag"
+
 [tasks.release]
 description = "Build and upload a draft GitHub release (run by CI on a v* tag)"
 # Not meant to be run by hand. .github/workflows/release.yml runs it when a
