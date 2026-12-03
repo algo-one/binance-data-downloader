@@ -360,8 +360,7 @@ So the publication has two branches, and every step in them is checked:
   1. The sidecar is unlinked and the directory synced: the removal is on disk
      before anything else changes. If the sync fails, the old archive is left
      untouched.
-  2. If the sidecar was *already* absent but something of the entry is on disk,
-     the directory is synced anyway. An earlier attempt may have unlinked it and
+  2. If the sidecar was *already* absent, the directory is synced anyway. An earlier attempt may have unlinked it and
      failed at step 1's sync, and an unlink this process can no longer see may
      still be undone by crash recovery.
   3. The archive is renamed into place and the rename confirmed durable. If
@@ -371,8 +370,12 @@ So the publication has two branches, and every step in them is checked:
   5. The Parquet is built from the archive just published and stamped with the
      hash this process computed over its bytes.
 
-A cold entry (no archive, sidecar or Parquet) needs no step 2: there is no old
-generation a crash could bring back.
+Step 2 runs even for an entry that looks cold (no archive, sidecar or Parquet).
+On POSIX an eviction or `bmd verify -rm` deletes with a plain unlink and no
+directory sync, and a file can be deleted by hand, so an entry that is empty
+now can still have its old sidecar brought back by a crash. The barrier makes
+those earlier deletions durable before the new archive arrives. It costs one
+directory sync per new archive.
 
 Once step 1 begins the sequence runs to its end or its first failure — never to a
 caller's cancellation, which is honoured only before it starts. Every state an

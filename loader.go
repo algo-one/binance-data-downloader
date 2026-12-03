@@ -104,6 +104,14 @@ const (
 // per-Loader, and two Loaders each pacing themselves correctly still exceed
 // Binance's per-IP quota together.
 //
+// The REST cooldown is per-Loader too, and that is the sharper edge. When
+// Binance answers 429, 403 or 418, the Loader that heard it holds back its own
+// REST requests until the server's Retry-After has passed. A second Loader in
+// the same process has not heard it, and keeps sending from the same address —
+// which is exactly what Binance escalates into an IP ban. Sharing one Loader
+// avoids that; if you must run two, give each its own [WithRateLimit] share so
+// a throttle is unlikely in the first place.
+//
 // The zero value is not usable; build one with [NewLoader].
 type Loader struct {
 	// cache is tier 1 + tier 2, and the only thing here that touches the disk.

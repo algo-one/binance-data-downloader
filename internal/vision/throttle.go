@@ -184,13 +184,27 @@ type throttle struct {
 	// waitUntil is the end of a cooldown that requests wait out.
 	waitUntil time.Time
 
-	// refuseUntil, and the origin that set it, describe a cooldown too long to
-	// wait for. A ban is kept apart because it outranks a throttle: while one
-	// lasts, every refusal must say "banned".
-	refuseUntil  time.Time
-	refuseOrigin origin
-	banUntil     time.Time
-	banOrigin    origin
+	// A cooldown too long to wait for refuses requests instead. There are
+	// three, kept apart because each says something different, and a refused
+	// request must report the most serious one still in force:
+	//
+	//   - banUntil: an HTTP 418. While it lasts every refusal says "banned".
+	//   - throttledUntil: a 429 or 403. The address is sending too much.
+	//   - refuseUntil: anything else, such as a 503 asking for ten minutes.
+	//     That is Binance's failure, not a throttle.
+	//
+	// One shared deadline with one origin would get this wrong. If a 503 asks
+	// for ten minutes and a 429 then asks for two, the 429 cannot extend the
+	// deadline, so it could not replace the origin either — every refusal
+	// would say "server error" while the address is in fact throttled. And
+	// replacing the origin anyway would keep saying "rate limited" for eight
+	// minutes after the throttle ended. Separate windows get both halves right.
+	banUntil        time.Time
+	banOrigin       origin
+	throttledUntil  time.Time
+	throttledOrigin origin
+	refuseUntil     time.Time
+	refuseOrigin    origin
 
 	// forever is set by a Retry-After too large to represent, and is never
 	// cleared: there is no instant at which it expires.
@@ -218,7 +232,7 @@ func (t *throttle) state() CooldownState {
 
 	return CooldownState{
 		WaitUntil:   t.waitUntil,
-		RefuseUntil: t.refuseUntil,
+		RefuseUntil: latest(t.throttledUntil, t.refuseUntil),
 		BanUntil:    t.banUntil,
 		Forever:     t.forever != nil,
 	}
@@ -302,8 +316,17 @@ func (t *throttle) publish(d time.Duration, o origin) {
 	until := t.cfg.Now().Add(d)
 
 	if d > t.cfg.MaxWait {
-		if until.After(t.refuseUntil) {
-			t.refuseUntil, t.refuseOrigin = until, o
+		// Pick the window this origin belongs to. Taking the address of a
+		// struct field (&t.throttledUntil) gives a pointer into t itself, so
+		// the code below updates whichever window was picked without having
+		// to be written twice.
+		untilp, originp := &t.refuseUntil, &t.refuseOrigin
+		if rateLimited(o.status) {
+			untilp, originp = &t.throttledUntil, &t.throttledOrigin
+		}
+
+		if until.After(*untilp) {
+			*untilp, *originp = until, o
 			t.signalLocked()
 		}
 
@@ -333,10 +356,49 @@ func (t *throttle) publishForever(o origin) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if t.forever == nil || (o.status == http.StatusTeapot && t.forever.status != http.StatusTeapot) {
+	switch {
+	case t.forever == nil:
 		t.forever = &o
 		t.signalLocked()
+
+	case o.outranks(*t.forever):
+		// Already refusing forever, so no waiter has anything new to see;
+		// only the classification of later refusals changes.
+		t.forever = &o
 	}
+}
+
+// outranks reports whether a refusal caused by o should be reported instead of
+// one caused by cur, when both apply. Severity runs ban, then throttle, then
+// server failure:
+//
+//   - A 418 outranks anything that is not itself a 418.
+//   - A 429 or 403 outranks a server failure such as a 503, because "this
+//     address is sending too much" is the more specific diagnosis: it is the
+//     one that tells the caller to slow down, and the one Binance escalates
+//     into a ban if ignored.
+//
+// It never says an origin outranks one of equal severity, so the first
+// response to explain a deadline keeps explaining it.
+func (o origin) outranks(cur origin) bool {
+	switch {
+	case cur.status == http.StatusTeapot:
+		return false
+	case o.status == http.StatusTeapot:
+		return true
+	}
+
+	return rateLimited(o.status) && !rateLimited(cur.status)
+}
+
+// latest returns the later of two instants. The zero time.Time is earlier than
+// any real one, so an unset window never wins.
+func latest(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+
+	return b
 }
 
 // signalLocked wakes every waiter. The caller holds mu.
@@ -348,15 +410,26 @@ func (t *throttle) signalLocked() {
 // refusalLocked returns the error a request is refused with now, or nil. The
 // caller holds mu.
 //
-// The order is severity: a ban says the most, an unbounded hint is next because
-// it never ends, and an ordinary refusing interval last.
+// The order is severity — ban, then throttle, then server failure — and within
+// each, an unbounded hint before an interval, because it never ends. So a 503
+// that refuses forever still reports a 429's two-minute refusal while that
+// lasts: "slow down" is the thing the caller can act on.
 func (t *throttle) refusalLocked(now time.Time) error {
+	foreverIs := func(rateLimitedOnly bool) bool {
+		return t.forever != nil && rateLimited(t.forever.status) == rateLimitedOnly &&
+			t.forever.status != http.StatusTeapot
+	}
+
 	switch {
 	case t.forever != nil && t.forever.status == http.StatusTeapot:
 		return t.forever.refusal(0, true)
 	case now.Before(t.banUntil):
 		return t.banOrigin.refusal(t.banUntil.Sub(now), false)
-	case t.forever != nil:
+	case foreverIs(true):
+		return t.forever.refusal(0, true)
+	case now.Before(t.throttledUntil):
+		return t.throttledOrigin.refusal(t.throttledUntil.Sub(now), false)
+	case foreverIs(false):
 		return t.forever.refusal(0, true)
 	case now.Before(t.refuseUntil):
 		return t.refuseOrigin.refusal(t.refuseUntil.Sub(now), false)

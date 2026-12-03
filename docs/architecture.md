@@ -574,6 +574,16 @@ and before the retry loop decides anything — the only moment every concurrent
 request can still be told in time — and **consulted before every send**, by
 `Policy.Reserve`.
 
+**The cooldown is per Loader, not per process.** That is a known limit, not an
+oversight. Binance throttles and bans by IP address, so a 429 heard by one
+Loader says something true about every Loader in the process — but only the one
+that heard it holds back. A second Loader keeps sending into the window and
+risks escalating the throttle into a ban. The documented answer is one Loader
+per process (see the `Loader` doc comment). A process-wide cooldown, shared the
+way the default limiter is, would close the gap; it would also change what
+`WithRateLimit` isolates, so it is left for a deliberate design change rather
+than folded into a fix.
+
 | Response | Cooldown published | That request |
 | --- | --- | --- |
 | 429, hint ≤ 30 s | `max(hint, 1 s)` | retried by the HTTP loop |

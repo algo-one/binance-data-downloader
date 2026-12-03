@@ -1477,3 +1477,112 @@ func TestCancellationIsNeverAVerdict(t *testing.T) {
 		assertSameKlines(t, got, want)
 	})
 }
+
+// TestCachePublicationBarrierOnAColdLookingEntry: an entry with nothing on
+// disk still runs the barrier before its archive is renamed in.
+//
+// "Nothing on disk now" does not mean "nothing a crash can bring back". On
+// POSIX an eviction or `bmd verify -rm` deletes with a plain unlink and no
+// directory sync, so an evicted and refilled entry can look cold while its old
+// sidecar's removal is still only in the page cache. Without the barrier, a
+// crash could leave that old sidecar beside the new archive — the one state
+// tier-1 publication exists to prevent.
+func TestCachePublicationBarrierOnAColdLookingEntry(t *testing.T) {
+	t.Parallel()
+
+	injected := errors.New("injected failure")
+
+	tests := []struct {
+		name string
+		// setup returns a cache whose entry has nothing on disk.
+		setup func(t *testing.T) (*cache, cachePaths)
+	}{
+		{
+			name: "never filled",
+			setup: func(t *testing.T) (*cache, cachePaths) {
+				t.Helper()
+
+				c, _, _ := sharedCache(t, t.TempDir())
+
+				p, err := c.paths(testRef())
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				return c, p
+			},
+		},
+		{
+			name: "evicted, then refilled",
+			setup: func(t *testing.T) (*cache, cachePaths) {
+				t.Helper()
+
+				c, _, _, _, p := filled(t)
+
+				// What evictEntry does on POSIX: plain unlinks, no sync.
+				for _, path := range []string{p.archive, p.sidecar, p.parquet} {
+					mustRemove(t, path)
+				}
+
+				return c, p
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			c, p := tt.setup(t)
+
+			var (
+				fail atomic.Bool
+				log  opLog
+			)
+
+			fail.Store(true)
+
+			c.testOps = &publishOps{
+				barrier: func(dir string) error {
+					log.add("barrier")
+
+					if fail.Load() {
+						return injected
+					}
+
+					return cachefs.SyncBarrier(dir)
+				},
+				rename: func(oldpath, newpath string) error {
+					log.add("rename:" + filepath.Base(newpath))
+
+					return cachefs.Rename(oldpath, newpath)
+				},
+			}
+
+			// A barrier that fails stops the publication before the archive
+			// is renamed in: nothing is published on an unconfirmed absence.
+			if _, err := c.klines(t.Context(), testRef(), testSpec()); !errors.Is(err, injected) {
+				t.Fatalf("klines = %v, want the injected barrier failure", err)
+			}
+
+			assertAbsent(t, p.archive)
+			assertAbsent(t, p.sidecar)
+			assertAbsent(t, p.parquet)
+
+			// Allowed through, the barrier comes first, then the archive's
+			// rename, then the sidecar's.
+			fail.Store(false)
+
+			if _, err := c.klines(t.Context(), testRef(), testSpec()); err != nil {
+				t.Fatalf("klines: %v", err)
+			}
+
+			want := "barrier barrier rename:" + p.name + " rename:" + p.name + vision.ChecksumSuffix
+			if got := log.String(); got != want {
+				t.Errorf("steps = %q, want %q", got, want)
+			}
+
+			assertNoTemporaries(t, filepath.Dir(p.archive))
+		})
+	}
+}

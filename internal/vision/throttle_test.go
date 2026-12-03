@@ -668,6 +668,108 @@ func TestBanCooldown(t *testing.T) {
 	})
 }
 
+// TestRefusalReportsTheMostSeriousCause: when a server failure and a throttle
+// both refuse requests at once, a refused request reports the throttle for as
+// long as the throttle lasts, then the server failure for the rest of its own
+// window — whichever response arrived first.
+//
+// This is the case one shared deadline got wrong: a 503 asking for ten minutes,
+// then a 429 asking for two. The 429 could not extend the deadline, so it could
+// not change the reason either, and every refusal said "server error" while the
+// address was in fact being throttled.
+func TestRefusalReportsTheMostSeriousCause(t *testing.T) {
+	t.Parallel()
+
+	const (
+		server   = http.StatusServiceUnavailable
+		throttle = http.StatusTooManyRequests
+	)
+
+	type response struct {
+		status     int
+		retryAfter string
+	}
+
+	// A step sleeps until `at` from the start, then asks for admission and
+	// checks which sentinel the refusal wraps — nil when it must be admitted.
+	type step struct {
+		at   time.Duration
+		want error
+	}
+
+	tests := []struct {
+		name      string
+		responses []response
+		steps     []step
+	}{
+		{
+			name:      "a shorter 429 after a longer 503",
+			responses: []response{{server, "600"}, {throttle, "120"}},
+			steps: []step{
+				{at: 1 * time.Second, want: ErrRateLimited},
+				{at: 119 * time.Second, want: ErrRateLimited},
+				// The throttle is over; the 503's own window is not.
+				{at: 121 * time.Second, want: ErrServerError},
+				{at: 599 * time.Second, want: ErrServerError},
+				{at: 601 * time.Second, want: nil},
+			},
+		},
+		{
+			name:      "a shorter 503 after a longer 429",
+			responses: []response{{throttle, "600"}, {server, "120"}},
+			steps: []step{
+				{at: 1 * time.Second, want: ErrRateLimited},
+				{at: 121 * time.Second, want: ErrRateLimited},
+				{at: 601 * time.Second, want: nil},
+			},
+		},
+		{
+			name:      "a 429 after an unbounded 503",
+			responses: []response{{server, "10000000000"}, {throttle, "120"}},
+			steps: []step{
+				{at: 1 * time.Second, want: ErrRateLimited},
+				{at: 121 * time.Second, want: ErrServerError},
+			},
+		},
+		{
+			name:      "an unbounded 429 after an unbounded 503",
+			responses: []response{{server, "10000000000"}, {throttle, "10000000000"}},
+			steps: []step{
+				{at: 1 * time.Second, want: ErrRateLimited},
+				{at: 100 * 365 * 24 * time.Hour, want: ErrRateLimited},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				th := newThrottle(rate.NewLimiter(rate.Inf, 0), Cooldown{})
+				start := time.Now()
+
+				for _, r := range tt.responses {
+					observeStatus(th, r.status, r.retryAfter)
+				}
+
+				for _, s := range tt.steps {
+					time.Sleep(s.at - time.Since(start))
+
+					err := th.admit(t.Context())
+
+					switch {
+					case s.want == nil && err != nil:
+						t.Errorf("at %v: admit = %v, want admitted", s.at, err)
+					case s.want != nil && !errors.Is(err, s.want):
+						t.Errorf("at %v: admit = %v, want an error wrapping %v", s.at, err, s.want)
+					}
+				}
+			})
+		})
+	}
+}
+
 // TestAdmissionRefusesAnUnsatisfiableWeight: a bucket smaller than one request
 // can never admit it, which WaitN refused outright and so must this.
 func TestAdmissionRefusesAnUnsatisfiableWeight(t *testing.T) {

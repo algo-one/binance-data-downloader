@@ -331,15 +331,10 @@ func (c *cache) loadExclusive(
 		return nil, fmt.Errorf("cache: %s: %w", p.name, err)
 	}
 
-	parquetPresent, err := present(p.parquet)
-	if err != nil {
-		return nil, fmt.Errorf("cache: %s: %w", filepath.Base(p.parquet), err)
-	}
-
 	if !archivePresent || side.sum == "" {
 		// Cold, pruned, or half an entry (an archive with no usable sidecar).
 		// In every case the bytes have to come from Binance.
-		return c.replace(ctx, ref, spec, p, staged, side, archivePresent, parquetPresent, stale, false)
+		return c.replace(ctx, ref, spec, p, staged, side, stale, false)
 	}
 
 	// Both halves of tier 1 are here: rebuild from them, which is the
@@ -385,7 +380,7 @@ func (c *cache) loadExclusive(
 		prior = fmt.Errorf("%w; the parquet beside it: %s", prior, stale.Error())
 	}
 
-	return c.replace(ctx, ref, spec, p, staged, side, true, parquetPresent, prior, true)
+	return c.replace(ctx, ref, spec, p, staged, side, prior, true)
 }
 
 // replace publishes a downloaded archive for p and builds tier 2 from it.
@@ -395,8 +390,7 @@ func (c *cache) loadExclusive(
 // "the download failed" alone would hide why a download was attempted at all.
 func (c *cache) replace(
 	ctx context.Context, ref archiveRef, spec decodeSpec, p cachePaths,
-	staged **stagedArchive, side sidecarState, archivePresent, parquetPresent bool,
-	prior error, repair bool,
+	staged **stagedArchive, side sidecarState, prior error, repair bool,
 ) ([]Kline, error) {
 	label := "rebuilt after"
 	if repair {
@@ -419,7 +413,7 @@ func (c *cache) replace(
 		*staged = s
 	}
 
-	if err := c.publishArchive(ctx, p, *staged, side, archivePresent, parquetPresent); err != nil {
+	if err := c.publishArchive(ctx, p, *staged, side); err != nil {
 		return nil, withPrior(err, prior, label)
 	}
 
@@ -544,13 +538,14 @@ func (c *cache) stage(ctx context.Context, ref archiveRef, p cachePaths) (*stage
 //     as half an entry and downloads again.
 //  3. Write the new sidecar, durably.
 //
-// The barrier also runs when the sidecar was *already* absent and something of
-// the entry is still on disk. An earlier attempt may have unlinked it and
-// failed at its barrier, and an unlink this process can no longer see may
-// still be undone by crash recovery.
-//
-// A cold entry — no archive, no sidecar, no parquet — needs no barrier: there
-// is no old generation for a crash to bring back.
+// The barrier also runs when the sidecar was *already* absent — including when
+// the whole entry looks empty. An unlink this process can no longer see may
+// still be undone by crash recovery: an earlier attempt that unlinked the
+// sidecar and failed at its barrier; an eviction or `bmd verify -rm`, which on
+// POSIX delete with a plain unlink and no directory sync; a file deleted by
+// hand. "Not on disk now" is not "not on disk after a crash", so an entry that
+// looks cold is not trusted to be. The cost is one directory sync per new
+// archive, beside a download that took far longer.
 //
 // # Cancellation
 //
@@ -560,7 +555,7 @@ func (c *cache) stage(ctx context.Context, ref archiveRef, p cachePaths) (*stage
 // exists to make brief. Each step is a single filesystem call anyway, and none
 // of them could be interrupted.
 func (c *cache) publishArchive(
-	ctx context.Context, p cachePaths, s *stagedArchive, side sidecarState, archivePresent, parquetPresent bool,
+	ctx context.Context, p cachePaths, s *stagedArchive, side sidecarState,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return errkind.Interrupted(ctx, fmt.Errorf("cache: not publishing %s: %w", p.name, err))
@@ -586,7 +581,7 @@ func (c *cache) publishArchive(
 					"so the archive was left as it was: %w", p.name, err)
 			}
 
-		case archivePresent || parquetPresent:
+		default:
 			if err := ops.barrier(dir); err != nil {
 				return fmt.Errorf("cache: %s: the sidecar's absence could not be made durable, "+
 					"so the archive was left as it was: %w", p.name, err)

@@ -699,10 +699,11 @@ func TestKlinesPacesItselfAgainstTheLimiter(t *testing.T) {
 // two limiters each allowing the documented rate permit twice it — each correct
 // alone and wrong together.
 //
-// The limiter is not a field on API — it is captured by the Reserve closure the
-// constructor installs on the policy — so sharing is asserted where it actually
-// happens, on the sync.OnceValue that produces it, and the constructor is
-// checked for having wired pacing in at all.
+// The limiter is not a field on API — it is held by the throttle, whose admit
+// method the constructor installs as the policy's Reserve — so sharing is
+// asserted where it actually happens: on the sync.OnceValue that produces it,
+// and on the throttle each API holds. The constructor is also checked for
+// having wired pacing in at all.
 func TestKlinesDefaultsAreShared(t *testing.T) {
 	t.Parallel()
 
