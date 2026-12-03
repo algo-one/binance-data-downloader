@@ -469,11 +469,11 @@ func TestDownloadSummaryStartsOnItsOwnLine(t *testing.T) {
 
 // TestDownloadWithNoEndUsesNow checks the flag that is allowed to be missing.
 //
-// The clock is read in the CLI rather than left to the library, which is the
-// one place in this project that reads one inside logic. It is correct here and
-// this is what it buys: the generated file name, the summary and the candles
-// all describe the same instant, where a zero End would have the library
-// resolve its own "now" a moment later.
+// The clock is read once at the command boundary rather than left to the
+// library. This is what that buys: the generated file name, the summary and
+// the candles all describe the same instant, where a zero End would have the
+// library resolve its own "now" a moment later. This test goes through run, so
+// it sees the real clock; TestBuildRequestsEnd pins the logic with a fixed one.
 func TestDownloadWithNoEndUsesNow(t *testing.T) {
 	f := &fakeLoader{klines: testKlines(t, 1)}
 	f.install(t)
@@ -505,6 +505,101 @@ func TestDownloadWithNoEndUsesNow(t *testing.T) {
 	// resolves it and the file name would be named after the year 1.
 	if got.IsZero() {
 		t.Error("End is the zero time; the CLI should have resolved it")
+	}
+}
+
+// TestBuildRequestsEnd pins how buildRequests chooses each request's End from
+// the instant its caller captured for the invocation.
+//
+// The instant is fixed, so the assertions are exact. Without -end every
+// request in the cross product shares it; with -end the parsed value wins.
+func TestBuildRequestsEnd(t *testing.T) {
+	invoked := time.Date(2024, 6, 1, 12, 34, 56, 789, time.UTC)
+
+	tests := []struct {
+		name      string
+		symbols   []string
+		intervals []string
+		end       string
+		wantEnd   time.Time
+		wantN     int
+		wantUnit  string
+	}{
+		{
+			name:      "one request, no -end",
+			symbols:   []string{"BTC/USDT"},
+			intervals: []string{"1h"},
+			wantEnd:   invoked,
+			wantN:     1,
+			wantUnit:  "symbol",
+		},
+		{
+			name:      "several symbols and intervals share the invocation instant",
+			symbols:   []string{"BTC/USDT", "ETH/USDT"},
+			intervals: []string{"1h", "1d"},
+			wantEnd:   invoked,
+			wantN:     4,
+			wantUnit:  "download",
+		},
+		{
+			name:      "an explicit bare -end date overrides the instant",
+			symbols:   []string{"BTC/USDT", "ETH/USDT"},
+			intervals: []string{"1h", "1d"},
+			end:       "2024-03-31",
+			wantEnd:   time.Date(2024, 3, 31, 23, 59, 59, 999_999_999, time.UTC),
+			wantN:     4,
+			wantUnit:  "download",
+		},
+		{
+			name:      "an explicit RFC 3339 -end overrides the instant",
+			symbols:   []string{"BTC/USDT"},
+			intervals: []string{"1h", "1d"},
+			end:       "2024-02-01T06:00:00Z",
+			wantEnd:   time.Date(2024, 2, 1, 6, 0, 0, 0, time.UTC),
+			wantN:     2,
+			wantUnit:  "interval",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reqs, unit, err := buildRequests(tt.symbols, tt.intervals, "spot", "2024-01-15", tt.end, invoked)
+			if err != nil {
+				t.Fatalf("buildRequests: %v", err)
+			}
+
+			if len(reqs) != tt.wantN {
+				t.Fatalf("got %d requests, want %d", len(reqs), tt.wantN)
+			}
+
+			if unit != tt.wantUnit {
+				t.Errorf("unit = %q, want %q", unit, tt.wantUnit)
+			}
+
+			for _, req := range reqs {
+				if !req.End.Equal(tt.wantEnd) || req.End.Location() != time.UTC {
+					t.Errorf("%s %s: End = %s, want %s",
+						req.Symbol, req.Interval,
+						req.End.Format(time.RFC3339Nano), tt.wantEnd.Format(time.RFC3339Nano))
+				}
+			}
+		})
+	}
+}
+
+// TestBuildRequestsValidatesAgainstTheInstant checks that validation still
+// runs against the injected end: a -start after the invocation instant, with
+// no -end, is a usage error before any download starts.
+func TestBuildRequestsValidatesAgainstTheInstant(t *testing.T) {
+	invoked := time.Date(2024, 1, 10, 0, 0, 0, 0, time.UTC)
+
+	_, _, err := buildRequests([]string{"BTC/USDT"}, []string{"1h"}, "spot", "2024-01-15", "", invoked)
+	if err == nil {
+		t.Fatal("buildRequests accepted a -start after the invocation instant")
+	}
+
+	if !errors.Is(err, errUsage) {
+		t.Errorf("err = %v, want a usage error", err)
 	}
 }
 

@@ -84,7 +84,12 @@ Flags:
 		return err
 	}
 
-	reqs, unit, err := buildRequests(symbols, intervals, *market, *start, *end)
+	// The clock is read once, here at the command boundary, and passed down.
+	// Every request in this invocation shares this instant as its default end,
+	// so the generated file names and summary lines all describe one range.
+	invoked := time.Now().UTC()
+
+	reqs, unit, err := buildRequests(symbols, intervals, *market, *start, *end, invoked)
 	if err != nil {
 		return err
 	}
@@ -420,10 +425,12 @@ func checkOutForSeveral(out string, downloads int) error {
 // one per (symbol, interval) pair.
 //
 // Everything except those two is parsed once and shared, which is not merely
-// tidier. The clock below is the important one: reading it per request would
-// give the requests in a single command different end instants, so their
-// generated file names would disagree about the range and a directory of them
-// would no longer describe one download.
+// tidier. The end instant is the important one: when -end is omitted, every
+// request ends at now, the single instant the caller captured for this
+// invocation. Reading a clock per request would give the requests in one
+// command different end instants, so their generated file names would
+// disagree about the range and a directory of them would no longer describe
+// one download. An explicit -end overrides now.
 //
 // It validates before returning, so a mistyped symbol or interval fails here
 // rather than after a loader has been built and a listing has been fetched —
@@ -452,6 +459,7 @@ func checkOutForSeveral(out string, downloads int) error {
 func buildRequests(
 	symbols, intervals []string,
 	market, start, end string,
+	now time.Time,
 ) (reqs []binancedata.Request, unit string, err error) {
 	normalized, err := parseSymbols(symbols)
 	if err != nil {
@@ -473,23 +481,18 @@ func buildRequests(
 		return nil, "", err
 	}
 
-	// An omitted -end means "up to now", and the clock is read here rather
-	// than left to the library.
+	// An omitted -end means "up to now", resolved here rather than left to the
+	// library as a zero End.
 	//
 	// binancedata.Request documents the opposite preference, and is right for
-	// the case it is written about: a long-running process that stores a
-	// Request must leave End zero, or it freezes the end of its range at
-	// startup. A CLI invocation is the other case — one process, one call,
-	// which then exits — and resolving it here buys something the zero value
-	// cannot. The generated file name, the summary line and the candles all
-	// come from the same instant, rather than the name saying one thing and
-	// the data covering another.
+	// a long-running process that stores a Request: a fixed End freezes the
+	// range at startup. A CLI invocation is one process and one call, and
+	// resolving it here keeps the generated file name, the summary line and
+	// the candles on the same instant.
 	//
-	// This is also the only place in the project that reads a clock inside
-	// logic, and it is the layer where that is correct: everything below takes
-	// its time as a parameter precisely so that the reading happens at the
-	// edge, once, where a test never has to reach it.
-	to := time.Now().UTC()
+	// now comes from the caller rather than the clock, so this stays
+	// deterministic under test (CLAUDE.md: time is injected into logic).
+	to := now
 
 	if end != "" {
 		if to, err = parseEnd(end); err != nil {
